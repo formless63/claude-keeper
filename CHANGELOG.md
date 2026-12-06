@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- tmux-keeper: usage-limit resume. Sessions that stop on a usage limit are
+  resumed 2 minutes after the reset time (on by default; opt out per machine or
+  per session, see README).
 - `claude-keeper status` and `version` show the installed commit's date and
   subject; `status` also shows when it was installed and whether GitHub has
   newer commits.

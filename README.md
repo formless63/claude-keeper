@@ -49,6 +49,17 @@ Python scripts.
 5. **Check and update now and then**: `claude-keeper status`, then
    `claude-keeper update`.
 
+- **Usage-limit resume**: when a Claude session in a tmux pane stops on a
+  usage limit, the 2-minute tick reads the reset time from the session
+  transcript and, 2 minutes after it, types a "continue" prompt into the pane
+  (or `claude --resume <id> "<prompt>"` if Claude has exited and the pane is a
+  plain shell). On by default. Off for the machine:
+  `touch ~/.config/tmux-keeper/no-limit-resume`. Off for one session: add its id
+  or name to `~/.config/tmux-keeper/limit-resume-skip`. Prompt: first line of
+  `~/.config/tmux-keeper/limit-resume-prompt`. It gives up after 5 consecutive
+  limit stops. State: `~/.local/state/tmux-keeper/limit-resume.json`. Tests:
+  `python3 -m unittest discover -s tests`.
+
 ## Requirements
 
 - Linux with systemd (user services) and lingering allowed for your user.

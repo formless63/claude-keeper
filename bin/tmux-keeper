@@ -12,6 +12,8 @@ fresh `claude` at best. This fills that gap:
                        record live Claude background sessions (save-bg)
   tmux-keeper save-bg  record which `claude --bg` sessions are running
   tmux-keeper respawn-bg   at boot: `claude respawn <id>` for each of them
+  tmux-keeper limits   resume sessions that stopped on a usage limit once it resets
+                       (runs from tick; see "Usage-limit resume" below)
   tmux-keeper show     print the saved maps
 
 Background sessions (`claude --bg`, `/bg`, agent view) survive closed terminals
@@ -20,6 +22,15 @@ running. Only sessions that were live at the last save come back, so one you
 ended with `claude stop` stays stopped (allow one save interval, 2 min).
 save-bg also pins each new background session once (auto-pin), so idle ones
 aren't stopped after ~8 h; unpinning sticks. Opt out: ~/.config/tmux-keeper/no-autopin.
+
+Usage-limit resume: when an interactive session in a tmux pane stops on a
+usage limit ("You've hit your limit - resets 3pm (America/New_York)"), tick
+reads the reset time from the session transcript and, 2 minutes after it, types
+a "continue" prompt into the pane (or `claude --resume <id> "<prompt>"` if the
+Claude process is gone but the pane is a plain shell again). On by default.
+Off for the whole machine: touch ~/.config/tmux-keeper/no-limit-resume. Off for
+one session: put its id or name on a line of ~/.config/tmux-keeper/limit-resume-skip.
+Prompt text: first line of ~/.config/tmux-keeper/limit-resume-prompt.
 
 Claude panes come from ~/.claude/sessions/<pid>.json, which Claude Code writes
 for each live interactive session (sessionId, cwd, tmux pane id).
@@ -31,7 +42,8 @@ Safety:
   * resume only types into a pane whose current command is a plain shell and
     whose cwd matches, and never into a pane already running Claude.
 """
-import json, os, shlex, subprocess, sys, time
+import glob, json, os, re, shlex, subprocess, sys, time
+from datetime import datetime, timedelta, timezone
 
 HOME = os.path.expanduser("~")
 STATE = os.environ.get("TMUX_KEEPER_STATE", os.path.join(HOME, ".local/state/tmux-keeper"))
@@ -42,6 +54,16 @@ BG = os.path.join(STATE, "bg.json")
 SEEN = os.path.join(STATE, "autopin-seen.json")
 PINS = os.path.join(HOME, ".claude/jobs/pins.json")
 NO_AUTOPIN = os.path.join(HOME, ".config/tmux-keeper/no-autopin")
+LIMITS = os.path.join(STATE, "limit-resume.json")
+CONF = os.path.join(HOME, ".config/tmux-keeper")
+NO_LIMIT_RESUME = os.path.join(CONF, "no-limit-resume")
+LIMIT_SKIP = os.path.join(CONF, "limit-resume-skip")
+LIMIT_PROMPT = os.path.join(CONF, "limit-resume-prompt")
+CLAUDE_PROJECTS = os.path.join(HOME, ".claude/projects")
+LIMIT_GRACE = 120          # seconds after the reset before resuming
+LIMIT_FALLBACK = 1800      # seconds to wait when the message has no parsable reset time
+LIMIT_MAX_ATTEMPTS = 5     # consecutive resumes that hit the limit again before giving up
+DEFAULT_PROMPT = "The usage limit has reset. Please continue where you left off."
 CLAUDE_SESSIONS = os.path.join(HOME, ".claude/sessions")
 RESURRECT_SAVE = os.path.join(HOME, ".tmux/plugins/tmux-resurrect/scripts/save.sh")
 SHELLS = {"bash", "zsh", "sh", "fish", "dash"}
@@ -123,7 +145,8 @@ def live_claude_by_pane():
         if pane in found and found[pane]["updatedAt"] >= d.get("updatedAt", 0):
             continue
         found[pane] = {"sessionId": sid, "pid": pid, "updatedAt": d.get("updatedAt", 0),
-                       "name": d.get("name") if d.get("nameSource") == "user" else None}
+                       "name": d.get("name") if d.get("nameSource") == "user" else None,
+                       "status": d.get("status")}
     return found
 
 
@@ -339,6 +362,185 @@ def respawn_bg():
     return 1
 
 
+# --- usage-limit resume ------------------------------------------------------
+
+LIMIT_RE = re.compile(r"usage limit|hit your .{0,40}limit|limit reached|reached your .{0,40}limit|rate limit"
+                      r"|out of (?:extra )?usage|limit (?:will )?resets?", re.I)
+RESET_RE = re.compile(
+    r"resets?(?:\s+at)?\s+(?:(?P<mon>[A-Za-z]{3,9})\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?"
+    r"(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s*(?P<ap>[ap]m)(?:\s*\((?P<tz>[A-Za-z_/+\-0-9]+)\))?", re.I)
+EPOCH_RE = re.compile(r"\|\s*(\d{10})\b")
+
+
+def parse_reset(text, ref_ts):
+    """Epoch seconds when the limit in `text` resets, or None. `ref_ts` is when
+    the message was written (a bare clock time means its next occurrence)."""
+    m = EPOCH_RE.search(text)
+    if m:
+        return int(m.group(1))
+    m = RESET_RE.search(text)
+    if not m:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(m.group("tz")) if m.group("tz") else None
+    except Exception:
+        tz = None
+    if tz is None:
+        tz = datetime.fromtimestamp(ref_ts).astimezone().tzinfo
+    h = int(m.group("h")) % 12 + (12 if m.group("ap").lower() == "pm" else 0)
+    ref = datetime.fromtimestamp(ref_ts, tz)
+    try:
+        if m.group("mon"):
+            mon = datetime.strptime(m.group("mon")[:3].title(), "%b").month
+            cand = ref.replace(month=mon, day=int(m.group("day")), hour=h, minute=int(m.group("m") or 0),
+                               second=0, microsecond=0)
+            if cand < ref - timedelta(days=1):
+                cand = cand.replace(year=ref.year + 1)
+        else:
+            cand = ref.replace(hour=h, minute=int(m.group("m") or 0), second=0, microsecond=0)
+            if cand <= ref:
+                cand += timedelta(days=1)
+    except ValueError:
+        return None
+    return int(cand.timestamp())
+
+
+def entry_text(e):
+    c = (e.get("message") or {}).get("content")
+    if isinstance(c, str):
+        return c
+    return "\n".join(b.get("text", "") for b in c or [] if isinstance(b, dict) and b.get("type") == "text")
+
+
+def stalled_on_limit(lines):
+    """Look at transcript lines (JSONL, oldest first). If the last conversation
+    entry is an assistant limit/rate-limit error, return {uuid, text, ts}; else None."""
+    for ln in reversed(lines):
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        if e.get("type") not in ("assistant", "user"):
+            continue
+        if e.get("type") != "assistant":
+            return None  # the user (or a tool result) moved on after any limit message
+        text = entry_text(e)
+        if not (e.get("isApiErrorMessage") or e.get("error")) or not LIMIT_RE.search(text):
+            return None
+        try:
+            ts = datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")).timestamp()
+        except (KeyError, ValueError, AttributeError):
+            ts = time.time()
+        return {"uuid": e.get("uuid") or str(ts), "text": text, "ts": ts}
+    return None
+
+
+def transcript_tail(sid, nbytes=262144):
+    paths = glob.glob(os.path.join(CLAUDE_PROJECTS, "*", f"{sid}.jsonl"))
+    if not paths:
+        return []
+    try:
+        with open(paths[0], "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - nbytes))
+            data = f.read().decode(errors="replace")
+    except OSError:
+        return []
+    return data.splitlines()[1:] if len(data) >= nbytes else data.splitlines()
+
+
+def limit_resume_skipped(sid, name):
+    if os.path.exists(NO_LIMIT_RESUME):
+        return True
+    try:
+        with open(LIMIT_SKIP) as f:
+            skip = {ln.strip() for ln in f if ln.strip() and not ln.startswith("#")}
+    except OSError:
+        return False
+    return sid in skip or (name is not None and name in skip)
+
+
+def limit_prompt():
+    try:
+        return open(LIMIT_PROMPT).readline().strip() or DEFAULT_PROMPT
+    except OSError:
+        return DEFAULT_PROMPT
+
+
+def notify(body, prio="low"):
+    n = os.environ.get("TMUX_KEEPER_NOTIFY") or os.path.join(HOME, ".claude/bin/notify")
+    if os.access(n, os.X_OK):
+        subprocess.run([n, "-T", "claude-keeper", "-p", prio, "-t", "hourglass_flowing_sand", body],
+                       capture_output=True, timeout=20)
+
+
+def fmt_time(ts):
+    return datetime.fromtimestamp(ts).astimezone().strftime("%a %-I:%M %p %Z")
+
+
+def limits(now=None, send=None, transcript=transcript_tail):
+    """Schedule and perform usage-limit resumes. Safe to run every tick."""
+    now = time.time() if now is None else now
+    send = send or (lambda pane, text: (tmux("send-keys", "-t", pane, "-l", text),
+                                        tmux("send-keys", "-t", pane, "Enter")))
+    if os.path.exists(NO_LIMIT_RESUME):
+        return 0
+    state = read_map(LIMITS) or {}
+    live = {c["sessionId"]: (pane, c) for pane, c in live_claude_by_pane().items()}
+    changed = False
+    for sid, (pane, c) in live.items():
+        if limit_resume_skipped(sid, c.get("name")):
+            continue
+        hit = stalled_on_limit(transcript(sid))
+        cur = state.get(sid)
+        if not hit:
+            if cur:
+                del state[sid]; changed = True   # user moved on, or the resume worked
+            continue
+        if cur and cur["uuid"] == hit["uuid"]:
+            continue
+        attempts = (cur["attempts"] + 1) if cur else 1
+        reset = parse_reset(hit["text"], hit["ts"])
+        at = (reset + LIMIT_GRACE) if reset else (now + LIMIT_FALLBACK)
+        state[sid] = {"uuid": hit["uuid"], "resumeAt": at, "pane": pane, "name": c.get("name"),
+                      "attempts": attempts, "fired": attempts > LIMIT_MAX_ATTEMPTS, "reset": reset}
+        changed = True
+        what = "gave up (too many consecutive limit stops)" if attempts > LIMIT_MAX_ATTEMPTS \
+            else f"resume scheduled {fmt_time(at)}"
+        print(f"tmux-keeper: {c.get('name') or sid[:8]} hit a usage limit; {what}")
+        if attempts <= LIMIT_MAX_ATTEMPTS:
+            notify(f"{c.get('name') or sid[:8]} stopped on a usage limit; resuming {fmt_time(at)}")
+    for sid, st in list(state.items()):
+        if st["fired"] or now < st["resumeAt"]:
+            continue
+        if sid in live and live[sid][1].get("status") == "idle":
+            send(live[sid][0], limit_prompt())
+            print(f"tmux-keeper: resumed {st.get('name') or sid[:8]} after usage limit (typed prompt)")
+        elif sid in live:
+            continue  # busy: try again next tick
+        else:
+            m = read_map() or {}
+            e = next((p for p in m.get("panes", []) if p["sessionId"] == sid), None)
+            ps = panes() or {}
+            hit = next(((pid, p) for pid, p in ps.items() if e and p["target"] == e["target"]), None)
+            if not (hit and hit[1]["command"] in SHELLS and os.path.realpath(hit[1]["cwd"]) == os.path.realpath(e["cwd"])):
+                print(f"tmux-keeper: {st.get('name') or sid[:8]}: Claude gone and pane not a plain shell; dropping resume")
+                del state[sid]; changed = True
+                continue
+            send(hit[0], claude_cmd(e) + " " + shlex.quote(limit_prompt()))
+            print(f"tmux-keeper: restarted {st.get('name') or sid[:8]} after usage limit")
+        st["fired"] = True; changed = True
+        notify(f"{st.get('name') or sid[:8]} resumed after the usage limit reset")
+    if changed:
+        os.makedirs(STATE, mode=0o700, exist_ok=True)
+        tmp = LIMITS + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(state, f, indent=1)
+        os.replace(tmp, LIMITS)
+    return 0
+
+
 def tick():
     # tmux first: at shutdown (tmux-server.service ExecStop) every millisecond
     # counts, and save_bg's `claude agents` call takes a few hundred.
@@ -347,6 +549,11 @@ def tick():
         # resurrect's post-save hook calls `tmux-keeper save`
         rc = subprocess.run([RESURRECT_SAVE, "quiet"]).returncode
     save_bg()
+    try:
+        if not stopping():
+            limits()
+    except Exception as ex:  # never let this break the save timer
+        print(f"tmux-keeper: limits: {ex}", file=sys.stderr)
     return rc
 
 
@@ -362,6 +569,8 @@ def main():
         return save_bg()
     if cmd == "respawn-bg":
         return respawn_bg()
+    if cmd == "limits":
+        return limits()
     if cmd == "show":
         m, b = read_map(), read_map(BG)
         print(json.dumps(m, indent=1) if m else "no Claude pane map")
