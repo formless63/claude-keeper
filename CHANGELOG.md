@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 (2026-12-07)
 
+- claude-mgr `auth`: `auth status` (the daemon's sign-in state from
+  daemon-auth-status.json and daemon.log, plus `claude auth status`),
+  `auth start` (runs `claude auth login` in a pty under a detached helper and
+  returns the sign-in URL), `auth finish <handle>` (code on stdin, typed into
+  the same login), `auth cancel <handle>`. One sign-in per host, 10-minute
+  limit, state files mode 600; the code is never written to disk or output.
+  `status` gains an `auth` block (daemon state, sign-in in progress).
 - tmux-keeper: usage-limit resume. Sessions that stop on a usage limit are
   resumed 2 minutes after the reset time (on by default; opt out per machine or
   per session, see README).

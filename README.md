@@ -13,8 +13,10 @@ control them.
   background sessions are pinned automatically so Claude doesn't stop them
   when idle (turn off with `touch ~/.config/tmux-keeper/no-autopin`).
 - **`claude-mgr`**: one JSON command (`status`, `stop`, `pin`, `unpin`,
-  `respawn`, `create`) that a dashboard or phone app can call over SSH with a
-  key that can run nothing else. See [docs/INTEGRATING.md](docs/INTEGRATING.md).
+  `respawn`, `create`, `auth`) that a dashboard or phone app can call over SSH
+  with a key that can run nothing else. `auth` shows when the host's Claude
+  daemon is signed out and signs it in again with a code pasted into the
+  dashboard. See [docs/INTEGRATING.md](docs/INTEGRATING.md).
 
 Per user, no root, no daemon of its own: a few systemd user units and two
 Python scripts.
@@ -64,8 +66,8 @@ Python scripts.
 
 - Linux with systemd (user services) and lingering allowed for your user.
 - tmux 3.2 or newer (tested on 3.4 and 3.6), git, Python 3.8+.
-- Claude Code (tested on 2.1.323 to 2.1.325). Without it you still get the
-  tmux restore.
+- Claude Code (tested on 2.1.323 to 2.1.325; `claude-mgr auth` on 2.1.337).
+  Without it you still get the tmux restore.
 
 ## Install
 

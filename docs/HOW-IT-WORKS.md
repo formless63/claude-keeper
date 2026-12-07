@@ -60,6 +60,35 @@ agent view's Ctrl+T edits. The ids it has seen go in `autopin-seen.json`, so
 a session you unpin stays unpinned. To turn it off on a machine:
 `touch ~/.config/tmux-keeper/no-autopin`.
 
+## Signing the daemon in again (claude-mgr auth)
+
+The Claude daemon refreshes its OAuth token by itself. When that fails it
+writes `~/.claude/daemon-auth-status.json` (`auth_required`), logs "headless
+daemon cannot complete OAuth" and re-reads the stored credentials every 30 s;
+the background sessions stop working until someone signs in.
+
+`claude-mgr auth start` forks a helper (new session, stdio on /dev/null, so
+it survives the SSH call) that runs `claude auth login` in a pty with
+`BROWSER=/bin/false`, reads the sign-in URL from its output (escape codes
+stripped) and listens on a unix socket. State is
+`~/.local/state/claude-keeper/auth/<handle>.json` and `<handle>.sock` (dir 700,
+files 600). `auth finish` sends the code over the socket; the helper types it
+into the pty, waits for "Login successful." and exit status 0, and replies.
+The pty echoes the code, so the helper drops every line containing it. The
+helper exits after one code, on cancel, or after 10 minutes, and removes its
+files. A flock on `auth/lock` keeps it to one sign-in at a time. The daemon
+then finds the new credentials at its next 30 s re-check.
+
+The daemon does not delete the status file when it recovers, so claude-mgr
+takes the newest of that file and the daemon log's auth lines.
+
+A `claude setup-token` token is no substitute: it is inference-only, and
+Remote Control needs a full sign-in.
+
+On a host whose logind sets `KillUserProcesses=yes`, processes left behind by
+an SSH session are killed when it closes, which would end the helper; that is
+not the default.
+
 ## Odd-looking choices
 
 - **The unit is `tmux-server.service`, not `tmux.service`.** With

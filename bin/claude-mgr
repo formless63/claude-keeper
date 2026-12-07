@@ -12,6 +12,10 @@ put it in authorized_keys as a forced command and the key can do nothing else.
   claude-mgr create                  JSON on stdin: {"folder", "name"?, "notes"?,
                                      "prompt"?, "pin"?} -> new project folder +
                                      a named background session
+  claude-mgr auth status             daemon sign-in state + `claude auth status`
+  claude-mgr auth start              begin `claude auth login`: sign-in URL + handle
+  claude-mgr auth finish <handle>    code on stdin ({"code": ...}) -> signed in?
+  claude-mgr auth cancel <handle>    abandon a sign-in
 
 <id> is a background session's short id (8 hex) or any session's full
 sessionId (uuid). Output is always one JSON object; exit status 0 = ok.
@@ -184,7 +188,7 @@ def cmd_status(_args):
     out({"ok": True, "host": os.uname().nodename, "user": pwd.getpwuid(os.getuid()).pw_name,
          "time": int(time.time() * 1000), "claudeVersion": v, "projectsDir": PROJECTS,
          "keeperVersion": read_json(KEEPER_INSTALLED, {}).get("version"),
-         "sessions": collect()})
+         "auth": auth_summary(), "sessions": collect()})
 
 
 def cmd_stop(args):
@@ -304,6 +308,422 @@ def cmd_create(_args):
     out({"ok": True, "path": path, "id": short, "name": name, "pinned": pinned})
 
 
+# --- auth: the daemon's sign-in state, and signing in again from a dashboard ---
+#
+# The Claude daemon (which runs background sessions) cannot sign in by itself:
+# when its OAuth refresh fails it writes daemon-auth-status.json
+# {"status": "auth_required"} and re-reads the stored credentials every 30 s.
+# `auth start` runs `claude auth login` in a pty under a detached helper that
+# outlives the SSH call (the PKCE state lives in that process) and returns the
+# sign-in URL. `auth finish <handle>` passes the code (stdin) to the same
+# process over a unix socket. Tokens never leave the host; the code is never
+# written to disk, logs or stdout.
+
+AUTH_DIR = os.path.join(HOME, ".local/state/claude-keeper/auth")
+DAEMON_AUTH = os.path.join(CLAUDE_DIR, "daemon-auth-status.json")
+DAEMON_LOG = os.path.join(CLAUDE_DIR, "daemon.log")
+HANDLE = re.compile(r"^[0-9a-f]{16}$")
+CODE = re.compile(r"^[\x21-\x7e]{8,1024}$")   # printable ASCII, no spaces
+AUTH_TIMEOUT = int(os.environ.get("CLAUDE_MGR_AUTH_TIMEOUT", "600"))
+FINISH_WAIT = 60          # seconds for `claude auth login` to finish after the code
+ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?<>=]*[A-Za-z~]|\x1b[()][A-Za-z0-9]|\x1b[=>]")
+URL = re.compile(r"https://[^\s\x00-\x1f]+")
+LOG_TIME = re.compile(r"^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z\]")
+AUTH_OK = ("token found via keychain re-check", "token refreshed via keychain re-check retry",
+           "proactive refresh succeeded")
+AUTH_BAD = ("headless daemon cannot complete OAuth", "no token found, will re-check")
+# Keys of `claude auth status` passed on. Nothing in it is secret, but pass
+# only what a dashboard needs.
+ACCOUNT_KEYS = ("loggedIn", "authMethod", "apiProvider", "email", "orgName",
+                "subscriptionType", "loginExpiresAt")
+
+
+def log_ms(line):
+    import calendar
+    m = LOG_TIME.match(line)
+    if not m:
+        return None
+    try:
+        t = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
+    return int((t + float("0" + (m.group(2) or ""))) * 1000)
+
+
+def daemon_auth():
+    """The daemon's sign-in state from its status file and log; no claude call.
+    The daemon doesn't clear the status file when it recovers, so the newest
+    of the file and the log's auth lines wins."""
+    events = []
+    st = read_json(DAEMON_AUTH, None)
+    if isinstance(st, dict) and st.get("status") == "auth_required" and isinstance(st.get("since"), (int, float)):
+        events.append((int(st["since"]), "auth_required", "daemon-auth-status.json: auth_required"))
+    try:
+        with open(DAEMON_LOG, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 512 * 1024))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        if " auth: " not in line:
+            continue
+        t = log_ms(line)
+        if t is None:
+            continue
+        msg = line.split(" auth: ", 1)[1].strip()[:200]
+        if any(s in msg for s in AUTH_OK):
+            events.append((t, "ok", msg))
+        elif any(s in msg for s in AUTH_BAD):
+            events.append((t, "auth_required", msg))
+    if not events:
+        return {"state": "unknown", "since": None, "lastEvent": None}
+    t, state, msg = max(events, key=lambda e: e[0])
+    since = t
+    if state == "auth_required":   # since the first failure after the last success
+        oks = [e[0] for e in events if e[1] == "ok"]
+        last_ok = max(oks) if oks else -1
+        since = min(e[0] for e in events if e[1] == "auth_required" and e[0] > last_ok)
+    return {"state": state, "since": since, "lastEvent": {"time": t, "message": msg}}
+
+
+def account():
+    try:
+        r = run([claude_bin(), "auth", "status", "--json"], timeout=30)
+        d = json.loads(r.stdout)
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return {"loggedIn": None, "error": "claude auth status returned no JSON"}
+    if not isinstance(d, dict):
+        return {"loggedIn": None, "error": "claude auth status returned no JSON"}
+    return {k: d.get(k) for k in ACCOUNT_KEYS}
+
+
+def pid_is_helper(pid):
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            return b"claude-mgr" in f.read()
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def auth_cleanup(handle, pid=None):
+    if pid and pid != os.getpid() and pid_is_helper(pid):
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+        except OSError:
+            pass
+    for ext in (".json", ".sock"):
+        try:
+            os.unlink(os.path.join(AUTH_DIR, handle + ext))
+        except OSError:
+            pass
+
+
+def sign_ins():
+    """In-flight sign-ins (helper alive, not expired). Clears stale state."""
+    live = []
+    try:
+        names = os.listdir(AUTH_DIR)
+    except FileNotFoundError:
+        return live
+    now = int(time.time() * 1000)
+    for n in names:
+        if not n.endswith(".json"):
+            continue
+        h = n[:-5]
+        if not HANDLE.match(h):
+            continue
+        d = read_json(os.path.join(AUTH_DIR, n), None)
+        if not isinstance(d, dict):
+            continue
+        alive = pid_is_helper(d.get("pid")) and d.get("expiresAt", 0) > now
+        if alive and d.get("state") == "waiting":
+            live.append(d)
+        elif not alive:
+            auth_cleanup(h, d.get("pid"))
+    return live
+
+
+def auth_summary():
+    """Cheap auth block for `status` (no claude call)."""
+    pending = sign_ins()
+    return {"daemon": daemon_auth(),
+            "signIn": ({"handle": pending[0]["handle"], "expiresAt": pending[0]["expiresAt"]}
+                       if pending else None)}
+
+
+def auth_status_obj():
+    s = auth_summary()
+    return {"ok": True, "host": os.uname().nodename, "time": int(time.time() * 1000),
+            "account": account(), "daemon": s["daemon"], "signIn": s["signIn"]}
+
+
+def write_private(path, data):
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def auth_helper(handle):
+    """Runs detached: owns the `claude auth login` pty until it finishes, is
+    cancelled or times out. `auth finish/cancel` talk to it over a unix socket."""
+    import pty, select, socket, fcntl, termios, struct
+    state_path = os.path.join(AUTH_DIR, handle + ".json")
+    sock_path = os.path.join(AUTH_DIR, handle + ".sock")
+    started = int(time.time() * 1000)
+    state = {"handle": handle, "pid": os.getpid(), "state": "starting", "url": None,
+             "startedAt": started, "expiresAt": started + AUTH_TIMEOUT * 1000}
+    write_private(state_path, state)
+    child, fd = pty.fork()
+    if child == 0:
+        try:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 1000, 0, 0))
+        except OSError:
+            pass
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("DISPLAY", "WAYLAND_DISPLAY", "SSH_ORIGINAL_COMMAND")}
+        env.update(BROWSER="/bin/false", TERM="xterm-256color")
+        try:
+            os.execvpe(claude_bin(), [claude_bin(), "auth", "login"], env)
+        finally:
+            os._exit(127)
+
+    buf = {"text": "", "eof": False}
+
+    def read_some(wait):
+        """Read what the login process printed (escape codes removed)."""
+        if buf["eof"]:
+            time.sleep(wait)
+            return False
+        r, _, _ = select.select([fd], [], [], wait)
+        if not r:
+            return True
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            data = b""
+        if not data:
+            buf["eof"] = True
+            return False
+        buf["text"] = (buf["text"] + ANSI.sub("", data.decode("utf-8", "replace")).replace("\r", ""))[-20000:]
+        return True
+
+    def exit_code():
+        try:
+            pid, status = os.waitpid(child, os.WNOHANG)
+        except ChildProcessError:
+            return -1
+        if pid == 0:
+            return None
+        return os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
+
+    def kill_child():
+        try:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+        except OSError:
+            pass
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old = os.umask(0o177)
+    try:
+        srv.bind(sock_path)
+    finally:
+        os.umask(old)
+    srv.listen(2)
+    try:
+        # 1. Wait for the sign-in URL and the code prompt.
+        t_end = time.time() + 30
+        while time.time() < t_end:
+            alive = read_some(0.5)
+            m = URL.search(buf["text"])
+            if m and "\n" in buf["text"][m.end():]:
+                state["url"] = m.group(0)
+                break
+            if not alive:
+                break
+        if not state["url"]:
+            state.update(state="failed", detail=buf["text"].strip()[-300:] or "claude auth login printed no URL")
+            write_private(state_path, state)
+            return
+        state["state"] = "waiting"
+        write_private(state_path, state)
+
+        # 2. Wait for finish or cancel, the login process ending, or the timeout.
+        while True:
+            left = state["expiresAt"] / 1000 - time.time()
+            if left <= 0:
+                return
+            watch = [srv] if buf["eof"] else [srv, fd]
+            r, _, _ = select.select(watch, [], [], min(left, 5))
+            if fd in r and not read_some(0):
+                return   # the login process ended by itself
+            if srv not in r:
+                continue
+            conn, _ = srv.accept()
+            conn.settimeout(10)
+            try:
+                req = json.loads(conn.makefile("r").readline() or "{}")
+            except (ValueError, OSError):
+                conn.close()
+                continue
+            if req.get("op") == "cancel":
+                kill_child()
+                conn.sendall(b'{"result": "cancelled"}\n')
+                conn.close()
+                return
+            code = req.get("code")
+            if req.get("op") != "code" or not isinstance(code, str) or not CODE.match(code):
+                conn.sendall(b'{"result": "error", "detail": "bad request"}\n')
+                conn.close()
+                continue
+            mark = len(buf["text"])
+            os.write(fd, code.encode() + b"\r")
+            rc = None
+            t_end = time.time() + FINISH_WAIT
+            while rc is None and time.time() < t_end:
+                read_some(0.3)
+                rc = exit_code()
+            while read_some(0):   # whatever is left in the pty
+                pass
+            after = buf["text"][mark:].replace(code, "<code>")
+            # Leave out the echoed code line.
+            lines = [l.strip() for l in after.splitlines() if l.strip() and "<code>" not in l]
+            detail = "\n".join(lines)[-300:]
+            if rc == 0 and "Login successful" in after:
+                res = {"result": "success", "detail": detail}
+            elif rc is None:
+                res = {"result": "error", "detail": "claude auth login did not finish in time"}
+            else:
+                res = {"result": "rejected", "exitCode": rc, "detail": detail}
+            conn.sendall((json.dumps(res) + "\n").encode())
+            conn.close()
+            return
+    finally:
+        kill_child()
+        srv.close()
+        leftovers = [sock_path] if state["state"] == "failed" else [sock_path, state_path]
+        for p in leftovers:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+def auth_start():
+    import fcntl
+    os.makedirs(AUTH_DIR, mode=0o700, exist_ok=True)
+    os.chmod(AUTH_DIR, 0o700)
+    lock_fd = os.open(os.path.join(AUTH_DIR, "lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)   # one start at a time; released at exit
+    live = sign_ins()
+    if live:
+        d = live[0]
+        out({"ok": True, "handle": d["handle"], "url": d["url"], "expiresAt": d["expiresAt"],
+             "reused": True})
+    handle = os.urandom(8).hex()
+    sys.stdout.flush()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setsid()
+            if os.fork():
+                os._exit(0)
+            os.close(lock_fd)
+            devnull = os.open(os.devnull, os.O_RDWR)
+            for n in (0, 1, 2):
+                os.dup2(devnull, n)
+            auth_helper(handle)
+        finally:
+            os._exit(0)
+    os.waitpid(pid, 0)
+    path = os.path.join(AUTH_DIR, handle + ".json")
+    t_end = time.time() + 40
+    while time.time() < t_end:
+        d = read_json(path, None)
+        if isinstance(d, dict) and d.get("state") == "waiting" and d.get("url"):
+            out({"ok": True, "handle": handle, "url": d["url"], "expiresAt": d["expiresAt"],
+                 "reused": False})
+        if isinstance(d, dict) and d.get("state") == "failed":
+            auth_cleanup(handle)
+            fail("claude auth login failed to start", detail=str(d.get("detail") or "")[-300:])
+        time.sleep(0.2)
+    d = read_json(path, {})
+    auth_cleanup(handle, d.get("pid"))
+    fail("claude auth login printed no sign-in URL in time")
+
+
+def auth_send(handle, req, wait):
+    """Send one request to a sign-in helper; None when there is no such sign-in."""
+    import socket
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(wait)
+    try:
+        s.connect(os.path.join(AUTH_DIR, handle + ".sock"))
+        s.sendall((json.dumps(req) + "\n").encode())
+        reply = s.makefile("r").readline()
+    except (FileNotFoundError, ConnectionRefusedError):
+        return None
+    except OSError:
+        return {"result": "error", "detail": "the sign-in process did not answer"}
+    finally:
+        s.close()
+    try:
+        return json.loads(reply)
+    except ValueError:
+        return {"result": "error", "detail": "the sign-in process gave no answer"}
+
+
+def auth_finish(handle):
+    if not HANDLE.match(handle):
+        fail("bad handle", handle=handle)
+    raw = sys.stdin.read(4096).strip()
+    code = raw
+    if raw.startswith("{"):
+        try:
+            code = json.loads(raw).get("code")
+        except (ValueError, AttributeError):
+            code = None
+    code = code.strip() if isinstance(code, str) else ""
+    if not CODE.match(code):
+        fail('auth finish wants the code on stdin as {"code": "..."} (8-1024 printable characters, no spaces)')
+    res = auth_send(handle, {"op": "code", "code": code}, FINISH_WAIT + 25)
+    if res is None:
+        fail("no such sign-in (finished, cancelled or expired): run auth start again", handle=handle)
+    st = auth_status_obj()
+    st.update(handle=handle, result=res.get("result"),
+              detail=str(res.get("detail") or "").replace(code, "<code>")[-300:])
+    if res.get("result") != "success":
+        st.update(ok=False, error="the code was not accepted" if res.get("result") == "rejected"
+                  else "sign-in failed")
+        out(st, 1)
+    out(st)
+
+
+def auth_cancel(handle):
+    if not HANDLE.match(handle):
+        fail("bad handle", handle=handle)
+    d = read_json(os.path.join(AUTH_DIR, handle + ".json"), {})
+    res = auth_send(handle, {"op": "cancel"}, 15)
+    auth_cleanup(handle, d.get("pid") if isinstance(d, dict) else None)
+    out({"ok": True, "handle": handle, "result": "cancelled" if res else "not running"})
+
+
+def cmd_auth(args):
+    want = {"status": 1, "start": 1, "finish": 2, "cancel": 2}
+    if not args or args[0] not in want or len(args) != want[args[0]]:
+        fail("usage: claude-mgr auth {status|start|finish <handle>|cancel <handle>}", code=2)
+    if args[0] == "status":
+        out(auth_status_obj())
+    if args[0] == "start":
+        auth_start()
+    if args[0] == "finish":
+        auth_finish(args[1])
+    auth_cancel(args[1])
+
+
 VERBS = {
     "status": (cmd_status, 0),
     "stop": (cmd_stop, 1),
@@ -311,6 +731,7 @@ VERBS = {
     "unpin": (cmd_unpin, 1),
     "respawn": (cmd_respawn, 1),
     "create": (cmd_create, 0),
+    "auth": (cmd_auth, None),   # 1 or 2 arguments, checked by cmd_auth
 }
 
 
@@ -327,9 +748,9 @@ def main():
     else:
         argv = sys.argv[1:]
     if not argv or argv[0] not in VERBS:
-        fail("usage: claude-mgr {%s} [id]" % "|".join(VERBS), code=2)
+        fail("usage: claude-mgr {%s} [args]" % "|".join(VERBS), code=2)
     fn, nargs = VERBS[argv[0]]
-    if len(argv) - 1 != nargs:
+    if nargs is not None and len(argv) - 1 != nargs:
         fail(f"{argv[0]} takes {nargs} argument(s)", code=2)
     fn(argv[1:])
 

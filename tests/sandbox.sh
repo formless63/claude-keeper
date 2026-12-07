@@ -16,12 +16,29 @@ check() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "
 cleanup() { tmux kill-server 2>/dev/null || true; rm -rf "$T"; }
 trap cleanup EXIT
 
-# A stub claude: no sessions.
+# A stub claude: no sessions. `auth login` prints a sign-in URL the way
+# 2.1.337 does (hyperlink and colour escapes) and reads one code: good-code*
+# signs in, anything else is refused.
 cat > "$HOME/.local/bin/claude" <<'EOF'
 #!/bin/sh
-case "$1" in
-  agents) echo '[]' ;;
-  --version) echo '0.0.0 (stub)' ;;
+case "$1 $2" in
+  "auth status")
+    if [ -e "$HOME/.claude/.stub-creds" ]; then
+      echo '{"loggedIn": true, "authMethod": "claude.ai", "email": "a@example.com", "accessToken": "nope"}'
+    else
+      echo '{"loggedIn": false, "authMethod": "none"}'
+    fi ;;
+  "auth login")
+    u='https://claude.ai/oauth/authorize?z-stub123'
+    printf 'Opening browser to sign in...\r\nIf the browser did not open, visit:\r\n\033]8;;%s\007\033[94m%s\033[39m\033]8;;\007\r\nPaste code here if prompted > ' "$u" "$u"
+    read -r code
+    printf 'Signing in...\r\n'
+    case "$code" in
+      good-code*) mkdir -p "$HOME/.claude"; touch "$HOME/.claude/.stub-creds"; printf 'Login successful.\r\n'; exit 0 ;;
+      *) printf "Couldn't log in: That code wasn't accepted.\r\n"; exit 1 ;;
+    esac ;;
+  agents*) echo '[]' ;;
+  --version*) echo '0.0.0 (stub)' ;;
   *) exit 1 ;;
 esac
 EOF
@@ -62,6 +79,53 @@ check "forced: unknown verb rejected" sh -c '! SSH_ORIGINAL_COMMAND="rm -rf /" c
 check "forced: bad id rejected" sh -c 'SSH_ORIGINAL_COMMAND="stop ../../x" claude-mgr | grep -q "bad session id"'
 check "forced: status allowed" sh -c 'SSH_ORIGINAL_COMMAND="claude-mgr status" claude-mgr | grep -q "\"ok\": true"'
 check "create: bad folder rejected" sh -c "echo '{\"folder\":\"../x\"}' | claude-mgr create | grep -q folder"
+
+# claude-mgr auth, against the stub login (nothing real is signed in or out)
+j() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {"d": d}))' "$1"; }
+is() { local want="$1"; shift; test "$("$@")" = "$want"; }
+A="$HOME/.local/state/claude-keeper/auth"
+mkdir -p "$HOME/.claude"
+st=$(claude-mgr auth status)
+check "auth status: unknown without daemon files" is "('unknown', False)" j 'd["daemon"]["state"], d["account"]["loggedIn"]' <<<"$st"
+check "auth status: only listed account keys" sh -c '! grep -q accessToken' <<<"$st"
+echo '{"status":"auth_required","since":1000}' > "$HOME/.claude/daemon-auth-status.json"
+printf '[2026-12-06T10:35:00.000Z] [supervisor] auth: headless daemon cannot complete OAuth - run claude auth login to refresh\n' > "$HOME/.claude/daemon.log"
+check "auth status: auth_required" is "('auth_required', 1000)" j 'd["daemon"]["state"], d["daemon"]["since"]' <<<"$(claude-mgr auth status)"
+check "status carries the daemon auth state" is auth_required j 'd["auth"]["daemon"]["state"]' <<<"$(claude-mgr status)"
+check "auth: unknown subcommand rejected" sh -c '! claude-mgr auth login'
+check "auth: bad handle rejected" sh -c 'echo "{\"code\":\"good-code-1\"}" | claude-mgr auth finish ../x | grep -q "bad handle"'
+check "auth: forced shell syntax rejected" sh -c '! SSH_ORIGINAL_COMMAND="auth start; id" claude-mgr'
+
+s1=$(claude-mgr auth start); h1=$(j 'd["handle"]' <<<"$s1")
+check "auth start: sign-in URL" is 'https://claude.ai/oauth/authorize?z-stub123' j 'd["url"]' <<<"$s1"
+check "auth start: expires in 10 minutes" is True j 'abs(d["expiresAt"] / 1000 - __import__("time").time() - 600) < 30' <<<"$s1"
+check "auth state dir is private" is 700 stat -c %a "$A"
+check "auth state file is private" is 600 stat -c %a "$A/$h1.json"
+check "auth socket is private" is 600 stat -c %a "$A/$h1.sock"
+check "auth start: a second start reuses it" is "('$h1', True)" j 'd["handle"], d["reused"]' <<<"$(claude-mgr auth start)"
+check "status shows the pending sign-in" is "$h1" j 'd["auth"]["signIn"]["handle"]' <<<"$(claude-mgr status)"
+if f1=$(echo '{"code":"wrong-code-1"}' | claude-mgr auth finish "$h1"); then bad "auth finish: wrong code exits 1"; else ok "auth finish: wrong code exits 1"; fi
+check "auth finish: wrong code rejected" is "('rejected', False)" j 'd["result"], d["account"]["loggedIn"]' <<<"$f1"
+check "auth finish: code not echoed back" sh -c '! grep -q wrong-code-1' <<<"$f1"
+check "auth finish: sign-in gone afterwards" test ! -e "$A/$h1.sock"
+
+s2=$(SSH_ORIGINAL_COMMAND="auth start" claude-mgr); h2=$(j 'd["handle"]' <<<"$s2")
+check "auth start: new handle after a failed sign-in" sh -c "test -n '$h2' && test '$h2' != '$h1'"
+f2=$(echo '{"code":"good-code-2#state"}' | SSH_ORIGINAL_COMMAND="claude-mgr auth finish $h2" claude-mgr)
+check "auth finish (forced): signed in" is "(True, 'success', True)" j 'd["ok"], d["result"], d["account"]["loggedIn"]' <<<"$f2"
+check "auth: code not in stdout" sh -c '! grep -q good-code-2' <<<"$f2"
+check "auth: code not in any state file" sh -c "! grep -rq good-code-2 '$A'"
+printf '[2026-12-06T10:40:05.000Z] [supervisor] auth: token found via keychain re-check\n' >> "$HOME/.claude/daemon.log"
+check "auth status: daemon ok once it re-reads the login" is "('ok', 'token found via keychain re-check')" j 'd["daemon"]["state"], d["daemon"]["lastEvent"]["message"]' <<<"$(claude-mgr auth status)"
+
+h3=$(claude-mgr auth start | j 'd["handle"]')
+check "auth cancel" is cancelled j 'd["result"]' <<<"$(claude-mgr auth cancel "$h3")"
+check "auth cancel: nothing left" sh -c "test ! -e '$A/$h3.sock' && test ! -e '$A/$h3.json'"
+check "auth finish after cancel: no such sign-in" sh -c "echo '{\"code\":\"good-code-3\"}' | claude-mgr auth finish $h3 | grep -q 'no such sign-in'"
+h4=$(CLAUDE_MGR_AUTH_TIMEOUT=2 claude-mgr auth start | j 'd["handle"]')
+sleep 4
+check "auth start: times out" sh -c "test \"\$(claude-mgr auth status | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"signIn\"])')\" = None && test ! -e '$A/$h4.sock'"
+check "auth: no helper or login left running" sh -c "! pgrep -f '$HOME/.local/bin/[c]laude' >/dev/null"
 
 # Dashboard keys
 K='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGBV1h1j9pQ9oZ8d1cOq0Yt6m0yJ2n5X7hYv0sZr1aB7 test-dash@box'

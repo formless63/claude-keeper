@@ -41,8 +41,13 @@ claude-mgr status
  "user": "alice",
  "time": 1794700000000,
  "claudeVersion": "2.1.325 (Claude Code)",
- "keeperVersion": "1.0.0",
+ "keeperVersion": "1.1.0",
  "projectsDir": "/home/alice/projects",
+ "auth": {
+  "daemon": {"state": "ok", "since": 1794600000000,
+             "lastEvent": {"time": 1794600000000, "message": "proactive refresh succeeded"}},
+  "signIn": null
+ },
  "sessions": [
   {
    "id": "1a2b3c4d",
@@ -70,6 +75,7 @@ claude-mgr status
 | `time`, `startedAt` | Milliseconds since the epoch. |
 | `keeperVersion` | The installed claude-keeper version, or `null` when claude-mgr was installed by hand. |
 | `projectsDir` | Where `create` makes folders (`$CLAUDE_MGR_PROJECTS`, default `~/projects`). |
+| `auth` | The Claude daemon's sign-in state and any sign-in in progress, as in [`auth status`](#auth) (without `account`). Read from files, so it is cheap to poll. |
 | `id` | Short id when there is one, else the session id. Use it for the other verbs. |
 | `shortId` | Background sessions only; `null` for interactive ones. |
 | `kind` | As reported by `claude agents --json`: `"background"` or an interactive kind. |
@@ -146,8 +152,97 @@ It creates the folder, writes `AGENTS.md` (from
 show in the next `status`. Not idempotent: retrying after a timeout fails with
 `"folder already exists"`. Allow about 2 minutes for it.
 
+## auth
+
+The Claude daemon runs the background sessions. When its OAuth refresh fails
+it cannot sign in by itself: it writes `~/.claude/daemon-auth-status.json`
+(`{"status": "auth_required"}`), logs "headless daemon cannot complete OAuth"
+and re-reads the stored credentials every 30 s. These verbs let a dashboard
+sign the host in again: the dashboard shows the URL, the user signs in in
+their browser and pastes the code back. Tokens never leave the host.
+
+```
+claude-mgr auth status
+claude-mgr auth start
+claude-mgr auth finish <handle>   < {"code": "..."}
+claude-mgr auth cancel <handle>
+```
+
+### auth status
+
+```json
+{
+ "ok": true,
+ "host": "devbox",
+ "time": 1794700000000,
+ "account": {"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
+             "email": "alice@example.com", "orgName": "...", "subscriptionType": "max",
+             "loginExpiresAt": null},
+ "daemon": {"state": "auth_required", "since": 1794690000000,
+            "lastEvent": {"time": 1794690000000, "message": "headless daemon cannot complete OAuth ..."}},
+ "signIn": {"handle": "0123456789abcdef", "expiresAt": 1794700600000}
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `account` | From `claude auth status`, only these keys. `loggedIn` is `null` (with `error`) when it gave no JSON. It shows the stored login, not whether the daemon has picked it up. |
+| `daemon.state` | `"ok"`, `"auth_required"` (show a "signed out" badge) or `"unknown"` (no status file and no auth lines in `~/.claude/daemon.log`, for example the daemon never ran). |
+| `daemon.since` | When the current state began (ms). |
+| `daemon.lastEvent` | The newest auth event: its time and the daemon's own message. |
+| `signIn` | The sign-in in progress, or `null`. |
+
+The daemon does not clear the status file when it recovers, so the state is
+whichever is newest: the file, or the daemon log's last auth line ("token
+found via keychain re-check", "proactive refresh succeeded", ... = ok).
+
+### auth start
+
+Starts `claude auth login` in a pty under a detached helper process that
+outlives the call (the login's PKCE state lives in that process). Returns the
+URL to open:
+
+`{"ok": true, "handle": "0123456789abcdef", "url": "https://claude.ai/oauth/authorize?z-...", "expiresAt": 1794700600000, "reused": false}`
+
+One sign-in per host: while one is in progress, `start` returns it again with
+`"reused": true`. It ends after 10 minutes (`expiresAt`), after one `finish`,
+or on `cancel`. Takes a few seconds.
+
+### auth finish
+
+```
+claude-mgr auth finish <handle>   < {"code": "..."}
+```
+
+stdin is `{"code": "..."}`: the code claude.ai shows after signing in, 8 to
+1024 printable characters without spaces. It is on stdin so it never appears
+in a command line, and it is never written to disk or echoed. `finish` types
+it into the waiting login and waits for it to end (up to about 60 s), then
+returns the `auth status` object plus:
+
+| Field | Meaning |
+|---|---|
+| `handle` | As given. |
+| `result` | `"success"`, `"rejected"` (the code wasn't accepted) or `"error"`. |
+| `detail` | Claude's last lines, at most 300 characters. |
+
+Success exits 0. Anything else exits 1 with `"ok": false` and `error`. Each
+sign-in takes one code: after a failure, `start` again for a new URL. An
+unknown, finished or expired handle: `"no such sign-in ..."`.
+
+After success, `account.loggedIn` is true at once; the daemon picks the new
+login up within about 30 s, so poll `auth status` until `daemon.state` is
+`"ok"`. The handle is 16 lowercase hex characters; anything else gets
+`"bad handle"`.
+
+### auth cancel
+
+`{"ok": true, "handle": "...", "result": "cancelled"}` (or `"not running"` when
+there was nothing to cancel).
+
 ## Limits to set on the client
 
 The reference client (the dashboard this was built for) uses an 8 s connect
-deadline, 20 s per command (120 s for `create`) and caps stdout at 2 MiB.
+deadline, 20 s per command (120 s for `create`, 60 s for `auth start`, 120 s for
+`auth finish`) and caps stdout at 2 MiB.
 `status` on a busy host is a few kilobytes.

@@ -89,6 +89,15 @@ Use an SSH library in your server process (for Node, `ssh2`; Python,
   idempotent.
 - Show names and folders only. claude-mgr never returns transcripts, and the
   page shouldn't try to get them.
+- **Signed out**: `status` carries `auth.daemon.state`. When it is
+  `"auth_required"`, show a badge on the host and a **Re-authenticate**
+  button: call `auth start` (allow 60 s), show its `url` as a link that opens
+  in a new tab, and a field for the code claude.ai shows after sign-in. Send
+  it with `auth finish <handle>` as `{"code": "..."}` on stdin (allow 120 s);
+  never put the code in the verb line, a URL, a log or the audit record.
+  Show `result` / `error` / `detail`. On success, poll `auth status` until
+  `daemon.state` is `"ok"` (about 30 s). Offer **Cancel** (`auth cancel`).
+  A failed code needs a new `auth start`.
 
 ### 4. Access and audit
 
@@ -96,19 +105,25 @@ Use an SSH library in your server process (for Node, `ssh2`; Python,
 - Record every action (stop, pin, unpin, respawn, create, success or failure)
   with who, when, which host and session, and the outcome. For `create`
   record the folder and the lengths of notes and prompt, not their text.
-  Reads don't need auditing.
+  Record `auth start`, `finish` (result only, never the code) and `cancel`
+  too. Reads don't need auditing.
 
 ## What this does and doesn't give the app
 
 - It can: list sessions; stop one; pin, unpin or respawn background ones; make
   a project folder under `~/projects` and start a pinned background session
-  there with a prompt.
+  there with a prompt; see whether the host's Claude is signed in, and sign it
+  in again with a code from the browser.
 - It can't: run a shell or any other program, read or write other files,
   forward ports, or use the host as a jump box.
 - Be clear about the remaining power: someone who takes over the app (with its
   key store) can start Claude sessions with prompts of their choosing on every
   connected host. That is the feature. Protect the app like the hosts it
   controls, audit actions, and revoke a host by removing its line.
+- The same holder could sign a host's Claude in to *their own* account with
+  `auth start` / `finish`, and then reach its sessions through Remote Control.
+  That is no more than starting sessions already allows, but check
+  `account.email` after a sign-in.
 
 ## A prompt for your coding agent
 
