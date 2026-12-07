@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.2.0 (2026-12-07)
+
+- claude-mgr `remove <id>`: takes a stopped background session off the list
+  with Claude Code's own `claude rm` (the conversation stays resumable). The
+  job dir is copied to `~/.claude/jobs-archive/<id>-<timestamp>` first, and the
+  id is dropped from `pins.json` and tmux-keeper's `bg.json`. Refuses running
+  and interactive sessions and a live daemon worker, and passes on
+  `claude rm`'s own refusals (never uses its discard/force options).
+- `status` and `auth status`: `auth.account` (the last `claude auth status`,
+  cached for 10 minutes in `status` unless the stored login changed, with
+  `checkedAt`), `auth.credentialsUpdatedAt` (mtime of the stored login: the
+  last renewal or sign-in), `auth.daemon.nextRefreshAt` (the daemon's next
+  planned token renewal). Docs: `loginExpiresAt` is when the sign-in itself
+  ends (Claude: between 3 days before it and it), not the access token.
+
 ## 1.1.0 (2026-12-07)
 
 - claude-mgr `auth`: `auth status` (the daemon's sign-in state from

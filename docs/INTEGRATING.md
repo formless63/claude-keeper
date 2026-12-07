@@ -81,17 +81,23 @@ Use an SSH library in your server process (for Node, `ssh2`; Python,
   and the tmux location when there is one), status and turn state (call out
   "waiting for input"), pinned, age.
 - Row actions: **Stop** (ask for confirmation), **Pin / Unpin** and **Respawn**
-  (background sessions only, as PROTOCOL.md says), and **Open** when
-  `remoteControlUrl` is set. That link opens the session in Claude on the
+  (background sessions only, as PROTOCOL.md says), **Remove** on stopped
+  background sessions (confirm; `claude rm`, the conversation stays
+  resumable), and **Open** when `remoteControlUrl` is set. That link opens the session in Claude on the
   phone or web, which is how you actually talk to it.
 - **New session** form: host, folder, optional name, notes and first prompt,
   pin (on by default). Don't retry `create` automatically: it isn't
   idempotent.
 - Show names and folders only. claude-mgr never returns transcripts, and the
   page shouldn't try to get them.
-- **Signed out**: `status` carries `auth.daemon.state`. When it is
-  `"auth_required"`, show a badge on the host and a **Re-authenticate**
-  button: call `auth start` (allow 60 s), show its `url` as a link that opens
+- **Sign-in**: `status` carries `auth`: the account (email, plan,
+  `loginExpiresAt`), the daemon state and when the stored login was last
+  renewed. `loginExpiresAt` is when the sign-in itself runs out, not the
+  short-lived access token: Claude says it ends between 3 days before that
+  date and the date, and renewing does not move it. When `auth.daemon.state`
+  is `"auth_required"`, show a badge on the host. Offer **Re-authenticate**
+  on every host (confirm first on a signed-in host: it replaces the login):
+  call `auth start` (allow 60 s), show its `url` as a link that opens
   in a new tab, and a field for the code claude.ai shows after sign-in. Send
   it with `auth finish <handle>` as `{"code": "..."}` on stdin (allow 120 s);
   never put the code in the verb line, a URL, a log or the audit record.
@@ -102,7 +108,7 @@ Use an SSH library in your server process (for Node, `ssh2`; Python,
 ### 4. Access and audit
 
 - Only the owner (admins) may use the page and its server endpoints.
-- Record every action (stop, pin, unpin, respawn, create, success or failure)
+- Record every action (stop, pin, unpin, respawn, remove, create, success or failure)
   with who, when, which host and session, and the outcome. For `create`
   record the folder and the lengths of notes and prompt, not their text.
   Record `auth start`, `finish` (result only, never the code) and `cancel`
@@ -110,7 +116,7 @@ Use an SSH library in your server process (for Node, `ssh2`; Python,
 
 ## What this does and doesn't give the app
 
-- It can: list sessions; stop one; pin, unpin or respawn background ones; make
+- It can: list sessions; stop one; pin, unpin, respawn or remove background ones; make
   a project folder under `~/projects` and start a pinned background session
   there with a prompt; see whether the host's Claude is signed in, and sign it
   in again with a code from the browser.

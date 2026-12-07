@@ -13,10 +13,11 @@ control them.
   background sessions are pinned automatically so Claude doesn't stop them
   when idle (turn off with `touch ~/.config/tmux-keeper/no-autopin`).
 - **`claude-mgr`**: one JSON command (`status`, `stop`, `pin`, `unpin`,
-  `respawn`, `create`, `auth`) that a dashboard or phone app can call over SSH
-  with a key that can run nothing else. `auth` shows when the host's Claude
-  daemon is signed out and signs it in again with a code pasted into the
-  dashboard. See [docs/INTEGRATING.md](docs/INTEGRATING.md).
+  `respawn`, `remove`, `create`, `auth`) that a dashboard or phone app can call
+  over SSH with a key that can run nothing else. `auth` shows the host's Claude
+  sign-in (account, when it ends, whether the daemon is signed out) and signs
+  it in again with a code pasted into the dashboard. `remove` clears a stopped
+  background session off the list (`claude rm`; the conversation is kept). See [docs/INTEGRATING.md](docs/INTEGRATING.md).
 
 Per user, no root, no daemon of its own: a few systemd user units and two
 Python scripts.

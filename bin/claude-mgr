@@ -9,6 +9,8 @@ put it in authorized_keys as a forced command and the key can do nothing else.
                                      interactive: SIGTERM to its claude process)
   claude-mgr pin <id> | unpin <id>   background sessions: keep running while idle
   claude-mgr respawn <id>            restart a stopped background session
+  claude-mgr remove <id>             take a stopped background session off the
+                                     list (`claude rm`; job dir archived first)
   claude-mgr create                  JSON on stdin: {"folder", "name"?, "notes"?,
                                      "prompt"?, "pin"?} -> new project folder +
                                      a named background session
@@ -23,11 +25,16 @@ sessionId (uuid). Output is always one JSON object; exit status 0 = ok.
 Forced-command mode: when SSH_ORIGINAL_COMMAND is set, the verb and arguments
 come from it (parsed with shlex, allow-listed), never from a shell.
 """
-import json, os, pwd, re, shlex, signal, subprocess, sys, time
+import json, os, pwd, re, shlex, shutil, signal, subprocess, sys, time
 
 HOME = os.path.expanduser("~")
 CLAUDE_DIR = os.path.join(HOME, ".claude")
-PINS = os.path.join(CLAUDE_DIR, "jobs/pins.json")
+JOBS = os.path.join(CLAUDE_DIR, "jobs")
+PINS = os.path.join(JOBS, "pins.json")
+JOBS_ARCHIVE = os.path.join(CLAUDE_DIR, "jobs-archive")
+ROSTER = os.path.join(CLAUDE_DIR, "daemon/roster.json")
+KEEPER_BG = os.path.join(os.environ.get("TMUX_KEEPER_STATE", os.path.join(HOME, ".local/state/tmux-keeper")),
+                         "bg.json")
 SESSIONS_DIR = os.path.join(CLAUDE_DIR, "sessions")
 PROJECTS = os.environ.get("CLAUDE_MGR_PROJECTS", os.path.join(HOME, "projects"))
 SHORT = re.compile(r"^[0-9a-f]{8}$")
@@ -188,7 +195,7 @@ def cmd_status(_args):
     out({"ok": True, "host": os.uname().nodename, "user": pwd.getpwuid(os.getuid()).pw_name,
          "time": int(time.time() * 1000), "claudeVersion": v, "projectsDir": PROJECTS,
          "keeperVersion": read_json(KEEPER_INSTALLED, {}).get("version"),
-         "auth": auth_summary(), "sessions": collect()})
+         "auth": auth_summary(with_account=True), "sessions": collect()})
 
 
 def cmd_stop(args):
@@ -244,6 +251,61 @@ def cmd_respawn(args):
     if p.returncode != 0:
         fail("claude respawn failed", detail=(p.stdout + p.stderr).strip()[-300:])
     out({"ok": True, "id": r["id"], "result": p.stdout.strip()})
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def cmd_remove(args):
+    """Take a stopped background session off the list with Claude's own
+    `claude rm` (it deletes ~/.claude/jobs/<id>; the conversation transcript
+    stays, so `claude --resume` still finds it). The job dir is copied to
+    ~/.claude/jobs-archive first, and the id is dropped from pins.json and
+    tmux-keeper's respawn list."""
+    r = find(args[0])
+    if r["kind"] != "background" or not r["shortId"]:
+        fail("only background sessions can be removed (an interactive session leaves the list when it exits)",
+             id=r["id"])
+    if r["running"]:
+        fail("session is running: stop it first", id=r["id"])
+    short = r["shortId"]
+    roster = read_json(ROSTER, {})
+    workers = roster.get("workers") if isinstance(roster, dict) else None
+    worker = workers.get(short) if isinstance(workers, dict) else None
+    if isinstance(worker, dict) and pid_alive(worker.get("pid")):
+        fail("the Claude daemon still has a live worker for this session: stop it first", id=short)
+    src = os.path.join(JOBS, short)
+    archive = None
+    if os.path.isdir(src):
+        os.makedirs(JOBS_ARCHIVE, mode=0o700, exist_ok=True)
+        archive = os.path.join(JOBS_ARCHIVE, f"{short}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+        try:
+            shutil.copytree(src, archive, symlinks=True)
+            shutil.copystat(src, archive)
+        except (OSError, shutil.Error) as e:
+            shutil.rmtree(archive, ignore_errors=True)
+            fail("could not archive the job dir", id=short, detail=str(e)[-300:])
+    p = run([claude_bin(), "rm", short], timeout=120)
+    if p.returncode != 0:
+        if archive:
+            shutil.rmtree(archive, ignore_errors=True)
+        fail("claude rm refused", id=short, detail=(p.stdout + p.stderr).strip()[-300:])
+    pins = read_json(PINS, None)
+    if isinstance(pins, list) and short in pins:
+        write_json(PINS, [x for x in pins if x != short])
+    bg = read_json(KEEPER_BG, None)
+    if isinstance(bg, dict) and isinstance(bg.get("sessions"), list) and \
+            any(isinstance(x, dict) and x.get("id") == short for x in bg["sessions"]):
+        bg["sessions"] = [x for x in bg["sessions"] if not (isinstance(x, dict) and x.get("id") == short)]
+        write_json(KEEPER_BG, bg)
+    out({"ok": True, "id": short, "result": (p.stdout or "removed").strip()[-300:], "archive": archive})
 
 
 def trust_folder(path):
@@ -322,6 +384,10 @@ def cmd_create(_args):
 AUTH_DIR = os.path.join(HOME, ".local/state/claude-keeper/auth")
 DAEMON_AUTH = os.path.join(CLAUDE_DIR, "daemon-auth-status.json")
 DAEMON_LOG = os.path.join(CLAUDE_DIR, "daemon.log")
+CREDENTIALS = os.path.join(CLAUDE_DIR, ".credentials.json")   # only its mtime is read
+ACCOUNT_CACHE = os.path.join(HOME, ".local/state/claude-keeper/account.json")
+ACCOUNT_TTL = 600         # seconds `status` reuses the last `claude auth status`
+NEXT_REFRESH = re.compile(r"scheduling proactive refresh in (\d+)s")
 HANDLE = re.compile(r"^[0-9a-f]{16}$")
 CODE = re.compile(r"^[\x21-\x7e]{8,1024}$")   # printable ASCII, no spaces
 AUTH_TIMEOUT = int(os.environ.get("CLAUDE_MGR_AUTH_TIMEOUT", "600"))
@@ -365,6 +431,7 @@ def daemon_auth():
             lines = f.read().decode("utf-8", "replace").splitlines()
     except OSError:
         lines = []
+    next_refresh = None
     for line in lines:
         if " auth: " not in line:
             continue
@@ -372,19 +439,32 @@ def daemon_auth():
         if t is None:
             continue
         msg = line.split(" auth: ", 1)[1].strip()[:200]
+        m = NEXT_REFRESH.search(msg)
+        if m:
+            next_refresh = t + int(m.group(1)) * 1000
         if any(s in msg for s in AUTH_OK):
             events.append((t, "ok", msg))
         elif any(s in msg for s in AUTH_BAD):
             events.append((t, "auth_required", msg))
     if not events:
-        return {"state": "unknown", "since": None, "lastEvent": None}
+        return {"state": "unknown", "since": None, "lastEvent": None, "nextRefreshAt": next_refresh}
     t, state, msg = max(events, key=lambda e: e[0])
     since = t
     if state == "auth_required":   # since the first failure after the last success
         oks = [e[0] for e in events if e[1] == "ok"]
         last_ok = max(oks) if oks else -1
         since = min(e[0] for e in events if e[1] == "auth_required" and e[0] > last_ok)
-    return {"state": state, "since": since, "lastEvent": {"time": t, "message": msg}}
+    return {"state": state, "since": since, "lastEvent": {"time": t, "message": msg},
+            "nextRefreshAt": next_refresh}
+
+
+def credentials_mtime():
+    """When the stored login was last written (sign-in or token renewal, by
+    any Claude process). Only the file's mtime is read, never its contents."""
+    try:
+        return int(os.stat(CREDENTIALS).st_mtime * 1000)
+    except OSError:
+        return None
 
 
 def account():
@@ -395,7 +475,26 @@ def account():
         return {"loggedIn": None, "error": "claude auth status returned no JSON"}
     if not isinstance(d, dict):
         return {"loggedIn": None, "error": "claude auth status returned no JSON"}
-    return {k: d.get(k) for k in ACCOUNT_KEYS}
+    a = {k: d.get(k) for k in ACCOUNT_KEYS}
+    a["checkedAt"] = int(time.time() * 1000)
+    try:
+        os.makedirs(os.path.dirname(ACCOUNT_CACHE), mode=0o700, exist_ok=True)
+        write_private(ACCOUNT_CACHE, a)
+    except OSError:
+        pass
+    return a
+
+
+def cached_account():
+    """`account()` at most every ACCOUNT_TTL seconds, sooner when the stored
+    login changed since (a sign-in or a renewal moves loginExpiresAt)."""
+    d = read_json(ACCOUNT_CACHE, None)
+    now = int(time.time() * 1000)
+    if isinstance(d, dict) and isinstance(d.get("checkedAt"), int) and now - d["checkedAt"] < ACCOUNT_TTL * 1000:
+        cm = credentials_mtime()
+        if cm is None or cm <= d["checkedAt"]:
+            return {k: d.get(k) for k in ACCOUNT_KEYS + ("checkedAt",)}
+    return account()
 
 
 def pid_is_helper(pid):
@@ -444,10 +543,11 @@ def sign_ins():
     return live
 
 
-def auth_summary():
-    """Cheap auth block for `status` (no claude call)."""
+def auth_summary(with_account=False):
+    """The auth block for `status`: files only, plus the cached account."""
     pending = sign_ins()
-    return {"daemon": daemon_auth(),
+    extra = {"account": cached_account()} if with_account else {}
+    return {**extra, "daemon": daemon_auth(), "credentialsUpdatedAt": credentials_mtime(),
             "signIn": ({"handle": pending[0]["handle"], "expiresAt": pending[0]["expiresAt"]}
                        if pending else None)}
 
@@ -455,7 +555,8 @@ def auth_summary():
 def auth_status_obj():
     s = auth_summary()
     return {"ok": True, "host": os.uname().nodename, "time": int(time.time() * 1000),
-            "account": account(), "daemon": s["daemon"], "signIn": s["signIn"]}
+            "account": account(), "daemon": s["daemon"],
+            "credentialsUpdatedAt": s["credentialsUpdatedAt"], "signIn": s["signIn"]}
 
 
 def write_private(path, data):
@@ -730,6 +831,7 @@ VERBS = {
     "pin": (cmd_pin, 1),
     "unpin": (cmd_unpin, 1),
     "respawn": (cmd_respawn, 1),
+    "remove": (cmd_remove, 1),
     "create": (cmd_create, 0),
     "auth": (cmd_auth, None),   # 1 or 2 arguments, checked by cmd_auth
 }

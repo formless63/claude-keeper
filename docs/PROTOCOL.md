@@ -44,8 +44,13 @@ claude-mgr status
  "keeperVersion": "1.1.0",
  "projectsDir": "/home/alice/projects",
  "auth": {
+  "account": {"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
+              "email": "alice@example.com", "orgName": "...", "subscriptionType": "max",
+              "loginExpiresAt": "2027-01-03T17:36:15.079Z", "checkedAt": 1794699900000},
   "daemon": {"state": "ok", "since": 1794600000000,
-             "lastEvent": {"time": 1794600000000, "message": "proactive refresh succeeded"}},
+             "lastEvent": {"time": 1794600000000, "message": "proactive refresh succeeded"},
+             "nextRefreshAt": 1794628560000},
+  "credentialsUpdatedAt": 1794600000000,
   "signIn": null
  },
  "sessions": [
@@ -75,7 +80,7 @@ claude-mgr status
 | `time`, `startedAt` | Milliseconds since the epoch. |
 | `keeperVersion` | The installed claude-keeper version, or `null` when claude-mgr was installed by hand. |
 | `projectsDir` | Where `create` makes folders (`$CLAUDE_MGR_PROJECTS`, default `~/projects`). |
-| `auth` | The Claude daemon's sign-in state and any sign-in in progress, as in [`auth status`](#auth) (without `account`). Read from files, so it is cheap to poll. |
+| `auth` | The host's sign-in, as in [`auth status`](#auth). Everything but `account` is read from files; `account` is the last `claude auth status`, reused for up to 10 minutes unless the stored login changed since (`account.checkedAt` says when it was read). Cheap to poll. |
 | `id` | Short id when there is one, else the session id. Use it for the other verbs. |
 | `shortId` | Background sessions only; `null` for interactive ones. |
 | `kind` | As reported by `claude agents --json`: `"background"` or an interactive kind. |
@@ -122,6 +127,30 @@ claude-mgr respawn <id>
 
 Restarts a stopped background session with the same id and conversation:
 `claude respawn <short id>`. `{"ok": true, "id": "1a2b3c4d", "result": "..."}`
+
+## remove
+
+```
+claude-mgr remove <id>
+```
+
+Takes a stopped background session off the list with Claude Code's own
+`claude rm <short id>`, which deletes `~/.claude/jobs/<id>` (and, if it is
+safe, a worktree the session made). The conversation transcript is kept, so
+`claude --resume` still lists it. Before that, claude-mgr copies the job dir
+to `~/.claude/jobs-archive/<id>-<UTC timestamp>` (modes kept, folder mode
+700); afterwards it drops the id from `~/.claude/jobs/pins.json` and from
+tmux-keeper's respawn list (`bg.json`).
+
+`{"ok": true, "id": "1a2b3c4d", "result": "removed 1a2b3c4d", "archive": "/home/alice/.claude/jobs-archive/1a2b3c4d-20261207T154929Z"}`
+
+Refused (exit 1, nothing changed) when the session is running (`stop` it
+first), when it is interactive (an interactive session leaves the list by
+itself when it exits), when the daemon roster still has a live worker for it,
+or when `claude rm` refuses; then `detail` is Claude's reason (for example a
+worktree with unpushed commits, or "the background service may be
+restarting": try again). claude-mgr never passes `claude rm`'s discard or
+force options. `archive` is `null` when there was no job dir to copy.
 
 ## create
 
@@ -177,19 +206,24 @@ claude-mgr auth cancel <handle>
  "time": 1794700000000,
  "account": {"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
              "email": "alice@example.com", "orgName": "...", "subscriptionType": "max",
-             "loginExpiresAt": null},
+             "loginExpiresAt": null, "checkedAt": 1794700000000},
  "daemon": {"state": "auth_required", "since": 1794690000000,
-            "lastEvent": {"time": 1794690000000, "message": "headless daemon cannot complete OAuth ..."}},
+            "lastEvent": {"time": 1794690000000, "message": "headless daemon cannot complete OAuth ..."},
+            "nextRefreshAt": null},
+ "credentialsUpdatedAt": 1794600000000,
  "signIn": {"handle": "0123456789abcdef", "expiresAt": 1794700600000}
 }
 ```
 
 | Field | Meaning |
 |---|---|
-| `account` | From `claude auth status`, only these keys. `loggedIn` is `null` (with `error`) when it gave no JSON. It shows the stored login, not whether the daemon has picked it up. |
+| `account` | From `claude auth status`, only these keys, plus `checkedAt` (ms). `loggedIn` is `null` (with `error`) when it gave no JSON. It shows the stored login, not whether the daemon has picked it up. |
+| `account.loginExpiresAt` | ISO time when the sign-in (the refresh login) runs out, or `null` when Claude doesn't know. It is not the access token, which renews by itself every few hours. Claude Code's own wording: the sign-in ends between 3 days before this date and this date, renewing does not move it, and it starts warning 10 days ahead. After that, sign in again. |
 | `daemon.state` | `"ok"`, `"auth_required"` (show a "signed out" badge) or `"unknown"` (no status file and no auth lines in `~/.claude/daemon.log`, for example the daemon never ran). |
 | `daemon.since` | When the current state began (ms). |
 | `daemon.lastEvent` | The newest auth event: its time and the daemon's own message. |
+| `daemon.nextRefreshAt` | When the daemon plans its next access-token renewal (its last "scheduling proactive refresh in Ns" log line), or `null`. |
+| `credentialsUpdatedAt` | When the stored login was last written (a sign-in, or a token renewal by any Claude process): the mtime of `~/.claude/.credentials.json`, whose contents are never read. `null` when there is no such file. |
 | `signIn` | The sign-in in progress, or `null`. |
 
 The daemon does not clear the status file when it recovers, so the state is
@@ -243,6 +277,6 @@ there was nothing to cancel).
 ## Limits to set on the client
 
 The reference client (the dashboard this was built for) uses an 8 s connect
-deadline, 20 s per command (120 s for `create`, 60 s for `auth start`, 120 s for
+deadline, 20 s per command (120 s for `create` and `remove`, 60 s for `auth start`, 120 s for
 `auth finish`) and caps stdout at 2 MiB.
 `status` on a busy host is a few kilobytes.
