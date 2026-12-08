@@ -86,7 +86,10 @@ Use an SSH library in your server process (for Node, `ssh2`; Python,
   resumable), and **Open** when `remoteControlUrl` is set. That link opens the session in Claude on the
   phone or web, which is how you actually talk to it.
 - **New session** form: host, folder, optional name, notes and first prompt,
-  pin (on by default). Don't retry `create` automatically: it isn't
+  pin (on by default). Offer **existing project** too: a picker from
+  `projects` (fetched when the form opens) plus a typed path, then `start`
+  with an optional first message. A "new session here" action on a session
+  row can prefill its host and folder. Don't retry `create` automatically: it isn't
   idempotent.
 - Show names and folders only. claude-mgr never returns transcripts, and the
   page shouldn't try to get them.
@@ -108,7 +111,7 @@ Use an SSH library in your server process (for Node, `ssh2`; Python,
 ### 4. Access and audit
 
 - Only the owner (admins) may use the page and its server endpoints.
-- Record every action (stop, pin, unpin, respawn, remove, create, success or failure)
+- Record every action (stop, pin, unpin, respawn, remove, create, start, success or failure)
   with who, when, which host and session, and the outcome. For `create`
   record the folder and the lengths of notes and prompt, not their text.
   Record `auth start`, `finish` (result only, never the code) and `cancel`
@@ -116,7 +119,8 @@ Use an SSH library in your server process (for Node, `ssh2`; Python,
 
 ## What this does and doesn't give the app
 
-- It can: list sessions; stop one; pin, unpin, respawn or remove background ones; make
+- It can: list sessions; stop one; pin, unpin, respawn or remove background ones; start a
+  pinned background session in any existing folder under the home directory; make
   a project folder under `~/projects` and start a pinned background session
   there with a prompt; see whether the host's Claude is signed in, and sign it
   in again with a code from the browser.

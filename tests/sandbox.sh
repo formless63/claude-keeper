@@ -47,6 +47,10 @@ case "$1 $2" in
     esac ;;
   agents*) cat "$HOME/.stub-agents.json" 2>/dev/null || echo '[]' ;;
   --version*) echo '0.0.0 (stub)' ;;
+  "--bg --name")
+    { printf 'cwd=%s\n' "$PWD"; for a in "$@"; do printf 'arg=[%s]\n' "$a"; done; } > "$HOME/.stub-bg.log"
+    echo '[{"id": "7e7e7e7e", "kind": "background", "sessionId": "7e7e7e7e-0000-4000-8000-000000000000", "pid": 1, "status": "idle", "startedAt": 9}]' > "$HOME/.stub-agents.json"
+    echo "Started in the background: 7e7e7e7e" ;;
   *) exit 1 ;;
 esac
 EOF
@@ -185,6 +189,42 @@ check "remove: archive dir is private" is 700 stat -c %a "$HOME/.claude/jobs-arc
 check "remove: unpinned" is "['5e6f7a8b', '9c9c9c9c']" j 'd' < "$J/pins.json"
 check "remove: off tmux-keeper's respawn list" is "['5e6f7a8b']" j '[x["id"] for x in d["sessions"]]' < "$HOME/.local/state/tmux-keeper/bg.json"
 check "remove: transcript untouched" grep -qx t "$HOME/.claude/projects/p/11111111-2222-3333-4444-555555555555.jsonl"
+rm -f "$HOME/.stub-agents.json"
+
+# projects + start: a session in an existing folder
+mkdir -p "$HOME/projects/alpha/.git" "$HOME/code/beta/.git" "$HOME/code/notgit" "$HOME/work/x" "$HOME/code/.hidden/.git"
+ln -s /etc "$HOME/code/etc-link"; ln -s "$HOME/code/beta" "$HOME/beta-link"
+cat > "$HOME/.stub-agents.json" <<JSON
+[{"id": "1a1a1a1a", "kind": "background", "cwd": "$HOME/projects/alpha", "startedAt": 50, "pid": 1, "status": "idle"},
+ {"id": "2a2a2a2a", "kind": "background", "cwd": "$HOME/projects/alpha", "startedAt": 40, "state": "done"},
+ {"kind": "interactive", "cwd": "$HOME/work/x", "startedAt": 30, "pid": 1},
+ {"kind": "interactive", "cwd": "/etc", "startedAt": 60, "pid": 1},
+ {"kind": "interactive", "cwd": "$HOME", "startedAt": 70, "pid": 1}]
+JSON
+pj=$(SSH_ORIGINAL_COMMAND="projects" claude-mgr)
+check "projects: sessions' folders first, newest first" is "['alpha', 'x', 'beta']" j '[p["name"] for p in d["projects"]]' <<<"$pj"
+check "projects: count, last used, git" is "(2, 50, True)" j '(d["projects"][0]["sessionCount"], d["projects"][0]["lastUsed"], d["projects"][0]["git"])' <<<"$pj"
+check "projects: repo without sessions" is "(0, None)" j '(d["projects"][2]["sessionCount"], d["projects"][2]["lastUsed"])' <<<"$pj"
+rm -f "$HOME/.stub-agents.json"
+[ -e "$HOME/.claude.json" ] || echo '{}' > "$HOME/.claude.json"
+st() { echo "$1" | claude-mgr start; }
+s1=$(st "{\"path\": \"$HOME/beta-link\"}")
+check "start: ok, named after the folder, pinned" is "(True, '7e7e7e7e', 'beta', True, '$HOME/code/beta')" j '(d["ok"], d["id"], d["name"], d["pinned"], d["path"])' <<<"$s1"
+check "start: runs in the resolved folder" grep -qx "cwd=$HOME/code/beta" "$HOME/.stub-bg.log"
+check "start: no prompt means no first message" is 3 grep -c '^arg=' "$HOME/.stub-bg.log"
+check "start: folder trusted" is True j 'd["projects"]["'"$HOME"'/code/beta"]["hasTrustDialogAccepted"]' < "$HOME/.claude.json"
+check "start: no AGENTS.md or git init" sh -c "test ! -e '$HOME/code/beta/AGENTS.md' && test ! -e '$HOME/code/beta/CLAUDE.md'"
+check "start: pinned" grep -q 7e7e7e7e "$HOME/.claude/jobs/pins.json"
+s2=$(echo "{\"path\": \"$HOME/work/x\", \"name\": \"fix it\", \"prompt\": \"-v look\", \"pin\": false}" | SSH_ORIGINAL_COMMAND="start" claude-mgr)
+check "start (forced): name, prompt, unpinned" is "('fix it', False)" j '(d["name"], d["pinned"])' <<<"$s2"
+check "start: a prompt starting with - is not an option" grep -qx 'arg=\[ -v look\]' "$HOME/.stub-bg.log"
+for bad in "$HOME" /etc "$HOME/.claude" "$HOME/nope" "relative/x" "$HOME/code/etc-link"; do
+  check "start: refuses $bad" sh -c "echo '{\"path\": \"$bad\"}' | claude-mgr start | grep -q '\"ok\": false'"
+done
+check "start: bad name refused" sh -c "echo '{\"path\": \"$HOME/work/x\", \"name\": \"x;id\"}' | claude-mgr start | grep -q 'name:'"
+c1=$(echo '{"folder": "newidea", "notes": "an idea"}' | claude-mgr create)
+check "create: new folder, AGENTS.md, first prompt, pinned" sh -c "test -f '$HOME/projects/newidea/AGENTS.md' && grep -q 'arg=\[Read AGENTS.md' '$HOME/.stub-bg.log'"
+check "create: result" is "('newidea', True)" j '(d["name"], d["pinned"])' <<<"$c1"
 rm -f "$HOME/.stub-agents.json"
 
 # Dashboard keys

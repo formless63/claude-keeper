@@ -8,6 +8,12 @@
   id is dropped from `pins.json` and tmux-keeper's `bg.json`. Refuses running
   and interactive sessions and a live daemon worker, and passes on
   `claude rm`'s own refusals (never uses its discard/force options).
+- claude-mgr `projects` (existing folders: where sessions ran, plus git repos
+  under the projects dir and `~/code`) and `start` (a new background session in
+  an existing folder under `$HOME`, optional first message, pinned by default;
+  trusts that one folder if needed, writes nothing into it).
+- `create`/`start`: a prompt starting with `-` is no longer read as an option;
+  trusting a folder writes through a symlinked `~/.claude.json`.
 - `status` and `auth status`: `auth.account` (the last `claude auth status`,
   cached for 10 minutes in `status` unless the stored login changed, with
   `checkedAt`), `auth.credentialsUpdatedAt` (mtime of the stored login: the

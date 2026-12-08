@@ -14,6 +14,10 @@ put it in authorized_keys as a forced command and the key can do nothing else.
   claude-mgr create                  JSON on stdin: {"folder", "name"?, "notes"?,
                                      "prompt"?, "pin"?} -> new project folder +
                                      a named background session
+  claude-mgr projects                JSON: existing folders to start a session in
+  claude-mgr start                   JSON on stdin: {"path", "name"?, "prompt"?,
+                                     "pin"?} -> a named background session in an
+                                     existing folder under $HOME
   claude-mgr auth status             daemon sign-in state + `claude auth status`
   claude-mgr auth start              begin `claude auth login`: sign-in URL + handle
   claude-mgr auth finish <handle>    code on stdin ({"code": ...}) -> signed in?
@@ -312,7 +316,7 @@ def trust_folder(path):
     """Mark a folder claude-mgr just created as trusted, the same flags the
     trust and external-imports dialogs set. Without it `claude --bg` refuses
     ("Workspace not trusted"). Only ever called for a folder we created."""
-    cfg = os.path.join(HOME, ".claude.json")
+    cfg = os.path.realpath(os.path.join(HOME, ".claude.json"))   # write through a symlink
     d = read_json(cfg, None)
     if not isinstance(d, dict):
         fail("cannot read ~/.claude.json to trust the new folder", path=path)
@@ -353,9 +357,18 @@ def cmd_create(_args):
         f.write("@AGENTS.md\n")
     run(["git", "init", "-q", path])
     trust_folder(path)
+    launch(path, name, prompt, bool(req.get("pin", True)))
+
+
+def launch(path, name, prompt, pin):
+    """`claude --bg --name <name> [prompt]` in path; pin it; print the result.
+    An empty prompt starts the session waiting for its first message."""
     before = {r["shortId"] for r in collect() if r["shortId"]}
-    p = subprocess.run([claude_bin(), "--bg", "--name", name, prompt], cwd=path,
-                       capture_output=True, text=True, timeout=120)
+    args = [claude_bin(), "--bg", "--name", name]
+    if prompt:
+        # A leading space keeps a prompt that starts with "-" from being read as an option.
+        args.append(" " + prompt if prompt.startswith("-") else prompt)
+    p = subprocess.run(args, cwd=path, capture_output=True, text=True, timeout=120)
     if p.returncode != 0:
         fail("claude --bg failed", path=path, detail=(p.stdout + p.stderr).strip()[-300:])
     m = re.search(r"\b([0-9a-f]{8})\b", p.stdout)
@@ -364,10 +377,94 @@ def cmd_create(_args):
         new = [r for r in collect() if r["shortId"] and r["shortId"] not in before]
         short = new[0]["shortId"] if new else None
     pinned = False
-    if short and req.get("pin", True):
+    if short and pin:
         set_pin(short, True)
         pinned = True
     out({"ok": True, "path": path, "id": short, "name": name, "pinned": pinned})
+
+
+PROJECT_ROOTS = (PROJECTS, os.path.join(HOME, "code"))
+MAX_PROJECTS = 500
+MAX_PATH = 1024
+
+
+def home_real():
+    return os.path.realpath(HOME)
+
+
+def under_home(path):
+    """The resolved path when it is a directory strictly under $HOME and
+    outside ~/.claude, else None."""
+    real = os.path.realpath(path)
+    home = home_real()
+    if real == home or not real.startswith(home + os.sep) or not os.path.isdir(real):
+        return None
+    claude_dir = os.path.realpath(CLAUDE_DIR)
+    if real == claude_dir or real.startswith(claude_dir + os.sep):
+        return None
+    return real
+
+
+def cmd_projects(_args):
+    """Existing folders a session can start in: where sessions ran, plus git
+    repos one level under the projects dir and ~/code."""
+    found = {}
+
+    def add(path, started=None, git=None):
+        real = under_home(path) if isinstance(path, str) and path.startswith("/") else None
+        if real is None:
+            return
+        e = found.setdefault(real, {"path": real, "name": os.path.basename(real), "lastUsed": None,
+                                    "sessionCount": 0, "git": os.path.exists(os.path.join(real, ".git"))})
+        if started is not None:
+            e["sessionCount"] += 1
+            if isinstance(started, (int, float)) and (e["lastUsed"] is None or started > e["lastUsed"]):
+                e["lastUsed"] = int(started)
+
+    for a in agents():
+        add(a.get("cwd"), a.get("startedAt") or 0)
+    for root in PROJECT_ROOTS:
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for n in names:
+            d = os.path.join(root, n)
+            if not n.startswith(".") and os.path.isdir(d) and os.path.exists(os.path.join(d, ".git")):
+                add(d)
+    rows = sorted(found.values(), key=lambda e: (-(e["lastUsed"] or 0), e["name"].lower()))
+    out({"ok": True, "projectsDir": PROJECTS, "projects": rows[:MAX_PROJECTS]})
+
+
+def is_trusted(path):
+    d = read_json(os.path.join(HOME, ".claude.json"), None)
+    proj = d.get("projects", {}).get(path) if isinstance(d, dict) and isinstance(d.get("projects"), dict) else None
+    return isinstance(proj, dict) and proj.get("hasTrustDialogAccepted") is True
+
+
+def cmd_start(_args):
+    try:
+        req = json.loads(sys.stdin.read(MAX_PROMPT + MAX_PATH + 4096) or "{}")
+    except ValueError:
+        fail("start wants a JSON object on stdin")
+    if not isinstance(req, dict):
+        fail("start wants a JSON object on stdin")
+    raw = req.get("path")
+    if not isinstance(raw, str) or not raw.startswith("/") or len(raw) > MAX_PATH or "\0" in raw:
+        fail("path: an absolute path to an existing folder under the home directory")
+    path = under_home(raw)
+    if path is None:
+        fail("path must be an existing folder under the home directory (not the home directory itself or ~/.claude)",
+             path=raw)
+    name = str(req.get("name") or os.path.basename(path)).strip()
+    if not NAME.match(name):
+        fail("name: letters, digits, space . _ - (max 64)", name=name)
+    prompt = str(req.get("prompt") or "").strip()
+    if len(prompt) > MAX_PROMPT:
+        fail("prompt too long")
+    if not is_trusted(path):
+        trust_folder(path)
+    launch(path, name, prompt, bool(req.get("pin", True)))
 
 
 # --- auth: the daemon's sign-in state, and signing in again from a dashboard ---
@@ -833,6 +930,8 @@ VERBS = {
     "respawn": (cmd_respawn, 1),
     "remove": (cmd_remove, 1),
     "create": (cmd_create, 0),
+    "projects": (cmd_projects, 0),
+    "start": (cmd_start, 0),
     "auth": (cmd_auth, None),   # 1 or 2 arguments, checked by cmd_auth
 }
 
