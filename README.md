@@ -12,6 +12,13 @@ control them.
   running before the reboot are respawned; ones you stopped stay stopped. New
   background sessions are pinned automatically so Claude doesn't stop them
   when idle (turn off with `touch ~/.config/tmux-keeper/no-autopin`).
+- **Claude Code and Codex stay current, and so do the sessions**: an hourly
+  timer runs `claude update` and `codex update`, then restarts every session
+  still on an older version once it has been idle for 20 minutes, back into the
+  same conversation: background sessions with `claude respawn`, tmux panes
+  with `--resume` / `codex resume`, and the long-lived Codex app-server that
+  Codex Desktop uses. A session that is busy, or might be, is never touched.
+  See [Auto-update](#auto-update).
 - **`claude-mgr`**: one JSON command (`status`, `stop`, `pin`, `unpin`,
   `respawn`, `create`, `auth`) that a dashboard or phone app can call over SSH
   with a key that can run nothing else. `auth` shows when the host's Claude
@@ -62,11 +69,50 @@ Python scripts.
   limit stops. State: `~/.local/state/tmux-keeper/limit-resume.json`. Tests:
   `python3 -m unittest discover -s tests`.
 
+## Auto-update
+
+`keeper-update.timer` runs `keeper-update run` about once an hour:
+
+1. `claude update` (native installs), and `codex update` when
+   releases.openai.com lists a newer Codex (standalone installs).
+2. A restart pass. A session running an older binary is restarted only when
+   all of these hold: Claude reports it idle; its transcript (Codex: rollout)
+   shows no turn in progress and nothing written for 20 minutes, subagents
+   included; it has no shell, sandbox or recently started child process; and,
+   in a tmux pane, nobody typed in that tmux session for 20 minutes, the prompt
+   has no unsent text, no dialog is open and the pane isn't in copy mode.
+   Anything it can't check counts as busy, and the reason is logged.
+   - Claude background session: `claude respawn <id>`.
+   - Claude in tmux: SIGTERM, then `claude --resume <id> <flags> --name <name>`
+     typed into the same pane (the same line a reboot uses).
+   - Codex in tmux: Ctrl-C twice, then `codex resume <id> <flags>`.
+   - Codex app-server (Codex Desktop over SSH): SIGTERM to it and its proxies;
+     the client reconnects and starts them on the new release.
+   - The Claude daemon restarts itself when the binary changes; it is only
+     reported.
+3. Old version directories that nothing runs are deleted.
+
+```bash
+keeper-update plan                 # what it would restart now, and why not the rest
+keeper-update run --dry-run        # the whole run, logging only
+journalctl --user -u keeper-update # what it did
+```
+
+Off for the machine: `touch ~/.config/tmux-keeper/no-auto-update`. Log only:
+`touch ~/.config/tmux-keeper/auto-update-dry-run`. Never restart one session:
+its id or name on a line of `~/.config/tmux-keeper/auto-restart-skip`
+(`codex-app-server` for the Codex server). `claude-keeper status` and
+`claude-mgr status` show installed and running versions and what is pending.
+A machine that should only get new binaries can run `keeper-update update`
+from cron instead of installing claude-keeper.
+
 ## Requirements
 
 - Linux with systemd (user services) and lingering allowed for your user.
 - tmux 3.2 or newer (tested on 3.4 and 3.6), git, Python 3.8+.
-- Claude Code (tested on 2.1.323 to 2.1.325; `claude-mgr auth` on 2.1.337).
+- Claude Code (tested on 2.1.323 to 2.1.325; `claude-mgr auth` on 2.1.337;
+  keeper-update on 2.1.323 to 2.1.346). Codex standalone install for Codex
+  updates (keeper-update tested with 0.159 to 0.177).
   Without it you still get the tmux restore.
 
 ## Install
@@ -135,6 +181,7 @@ Nothing changes: use tmux and Claude as usual. Things worth knowing:
 | `tmux-keeper-bg.service` | At boot, respawns the background sessions that were running. |
 | `tmux-spawn-.scope.d/50-tmux-keeper.conf` | Makes systemd stop tmux before its panes at shutdown, so the last save sees them. |
 | `claude-mgr` | JSON control surface for dashboards ([docs/PROTOCOL.md](docs/PROTOCOL.md)). |
+| `keeper-update` + `keeper-update.timer` | Hourly: update Claude Code and Codex, restart idle sessions onto the new version, prune old versions. |
 | `claude-keeper` | status, update, dashboard keys, uninstall. |
 
 Details and the reasons behind the odd-looking choices:
@@ -181,6 +228,11 @@ authorized keys stay (the keys stop working, since `claude-mgr` is gone).
   working as long as `claude agents --json` does.
 - Resume types a command into a restored pane. It only does that when the pane
   is a plain shell in the saved directory and not already running Claude.
+- keeper-update also reads Codex's internal files: rollouts in
+  `~/.codex/sessions`, `~/.codex/state_*.sqlite` (read-only) and the
+  standalone layout in `~/.codex/packages/standalone`. When they change, the
+  checks it can't make count as busy, so sessions are skipped rather than
+  restarted.
 - Linux and systemd only. macOS (launchd) is not supported.
 
 ## License

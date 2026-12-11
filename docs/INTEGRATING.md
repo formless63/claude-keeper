@@ -87,6 +87,9 @@ Use an SSH library in your server process (for Node, `ssh2`; Python,
 - **New session** form: host, folder, optional name, notes and first prompt,
   pin (on by default). Don't retry `create` automatically: it isn't
   idempotent.
+- **Versions**: show `updatePending` as a small "update pending" badge on
+  the row, and the host's `updates.pending` reasons in a tooltip (why a
+  session hasn't been moved to the new version yet).
 - Show names and folders only. claude-mgr never returns transcripts, and the
   page shouldn't try to get them.
 - **Signed out**: `status` carries `auth.daemon.state`. When it is

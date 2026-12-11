@@ -1,0 +1,16 @@
+[Unit]
+Description=keeper-update: update Claude Code and Codex, restart idle sessions onto the new version
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/locale
+# ~/.local/bin first: the Codex installer edits a shell profile when it isn't on PATH.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/keeper-update run
+# Commands that can start a daemon (claude respawn, the updaters) run in their
+# own scope via systemd-run. This is the backstop: the end of a run never
+# kills a process it started.
+KillMode=process
+TimeoutStartSec=45min
+Nice=10

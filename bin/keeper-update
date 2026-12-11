@@ -1,0 +1,1292 @@
+#!/usr/bin/env python3
+"""keeper-update: keep Claude Code and Codex current, and move idle sessions onto the new version.
+
+  keeper-update run [--dry-run]       update both, restart idle outdated sessions, prune (the timer)
+  keeper-update update [--dry-run]    only update the binaries
+  keeper-update restart [--dry-run]   only the restart pass
+  keeper-update plan [--json]         what a restart pass would do now, and why; changes nothing
+  keeper-update status                installed and running versions, last run
+
+Updating: `claude update` (native installs) and `codex update` (standalone
+installs, only when releases.openai.com lists a newer release). Running
+sessions keep the binary they started with, so after an update a session is
+restarted onto the new one, back into the same conversation, but only when
+it has been idle for 20 minutes:
+
+  * Claude background sessions: `claude respawn <id>`.
+  * Claude in a tmux pane: SIGTERM, then tmux-keeper's resume line
+    (`claude --resume <id> <flags> --name <name>`) typed into the same pane.
+  * Codex in a tmux pane: Ctrl-C twice, then `codex resume <id> <flags>`.
+  * The Codex app-server (the long-lived process Codex Desktop talks to over
+    SSH, and the TUI by default): SIGTERM to it and its `app-server proxy`
+    processes; the client reconnects and starts both from the new binary. A
+    daemon managed by `codex app-server daemon` updates itself and is left alone.
+  * The Claude daemon restarts itself when the claude binary changes; it is
+    only reported.
+
+Idle means all of: Claude's own status says idle; the transcript (Codex:
+rollout) shows no turn in progress and nothing written for 20 minutes,
+including subagent transcripts; no shell, sandbox or recently started child
+process; and for a tmux pane, nobody typed in that tmux session for 20 minutes,
+the prompt holds no unsent text, no dialog is open and the pane isn't in copy
+mode. Anything that can't be checked counts as busy: the session is skipped
+and the reason logged.
+
+Old version directories that nothing runs are deleted after the pass (Claude
+keeps the two newest; Codex the current and previous release).
+
+Off for the machine: touch ~/.config/tmux-keeper/no-auto-update
+Log only (the timer does nothing else): touch ~/.config/tmux-keeper/auto-update-dry-run
+Never restart one session: its id or name on a line of ~/.config/tmux-keeper/auto-restart-skip
+State of the last run: ~/.local/state/claude-keeper/update.json
+"""
+import fcntl, glob, json, os, re, shlex, shutil, signal, subprocess, sys, time
+
+HOME = os.path.expanduser("~")
+HERE = os.path.dirname(os.path.realpath(__file__))
+CONF = os.path.join(HOME, ".config/tmux-keeper")
+NO_UPDATE = os.path.join(CONF, "no-auto-update")
+DRY_FLAG = os.path.join(CONF, "auto-update-dry-run")
+SKIP_FILE = os.path.join(CONF, "auto-restart-skip")
+STATE_DIR = os.path.join(HOME, ".local/state/claude-keeper")
+STATE_FILE = os.path.join(STATE_DIR, "update.json")
+LOCK_FILE = os.path.join(STATE_DIR, "update.lock")
+
+CLAUDE_LINK = os.path.join(HOME, ".local/bin/claude")
+CLAUDE_VERSIONS = os.path.join(HOME, ".local/share/claude/versions")
+CLAUDE_PROJECTS = os.path.join(HOME, ".claude/projects")
+CLAUDE_SESSIONS = os.path.join(HOME, ".claude/sessions")
+CODEX_LINK = os.path.join(HOME, ".local/bin/codex")
+CODEX_HOME = os.path.join(HOME, ".codex")
+CODEX_PACKAGES = os.path.join(CODEX_HOME, "packages")
+CODEX_STANDALONE = os.path.join(CODEX_PACKAGES, "standalone")
+CODEX_RELEASES = os.path.join(CODEX_STANDALONE, "releases")
+CODEX_SESSIONS = os.path.join(CODEX_HOME, "sessions")
+CODEX_LATEST_URL = "https://releases.openai.com/codex/channels/latest"
+
+IDLE_SECS = 20 * 60          # idle for 20 minutes
+KEEP_CLAUDE_NEWEST = 2       # what Claude's own installer keeps
+SHELLS = {"bash", "zsh", "sh", "fish", "dash"}
+# Children that mean work is running (comm is cut to 15 characters).
+WORK_PREFIXES = ("bwrap", "codex-linux-s", "landrun")
+# Claude's own status / agent view turn state that count as idle.
+IDLE_STATUS = {"idle"}
+IDLE_STATES = {None, "blocked", "idle", "done"}
+CLAUDE_CLOSED_SYS = {"turn_duration", "stop_hook_summary", "away_summary"}
+CODEX_OPEN = {"task_started", "turn_started"}
+CODEX_CLOSED = {"task_complete", "turn_complete", "turn_aborted", "task_aborted"}
+DIALOG_RE = re.compile(r"esc to cancel|enter to confirm|enter to select|do you want to|\(y/n\)|\[y/n\]", re.I)
+BUSY_RE = re.compile(r"esc to interrupt|ctrl\+c to interrupt", re.I)
+SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+ESC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;:?<>=]*[A-Za-z~]|\x1b[()][A-Za-z0-9]|\x1b[=>]")
+SEP = "\x1f"
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+# Codex CLI: options that take a value, ones not to replay on resume, and
+# subcommands that are not the interactive TUI.
+CODEX_VALUE_FLAGS = {"-c", "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env",
+                     "--env", "-m", "--model", "--local-provider", "-p", "--profile", "-s", "--sandbox",
+                     "-C", "--cd", "--add-dir", "-a", "--ask-for-approval"}
+CODEX_DROP_FLAGS = {"--last", "--all", "--include-non-interactive", "--worktree"}
+CODEX_UNREPLAYABLE = {"-i", "--image"}   # takes several values: can't tell them from a prompt
+CODEX_NOT_TUI = {"exec", "e", "review", "login", "logout", "mcp", "mcp-server", "plugin", "app-server",
+                 "remote-control", "completion", "update", "doctor", "sandbox", "debug", "apply", "a",
+                 "queue", "archive", "delete", "migrate-rollouts", "migrate-nfs-db", "unarchive",
+                 "cloud", "exec-server", "features", "help", "agents", "fork"}
+
+_tk = None
+
+
+def tk():
+    """tmux-keeper as a module (pane map, resume line, notify). Loaded on first use."""
+    global _tk
+    if _tk is None:
+        import importlib.machinery, importlib.util
+        path = os.path.join(HERE, "tmux-keeper")
+        loader = importlib.machinery.SourceFileLoader("tmux_keeper", path)
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("tmux_keeper", loader))
+        loader.exec_module(mod)
+        _tk = mod
+    return _tk
+
+
+def log(msg):
+    print(f"keeper-update: {msg}", flush=True)
+
+
+def ago(secs):
+    secs = max(0, int(secs))
+    if secs < 120:
+        return f"{secs}s"
+    if secs < 7200:
+        return f"{secs // 60} min"
+    if secs < 172800:
+        return f"{secs // 3600} h"
+    return f"{secs // 86400} d"
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+# --- versions ------------------------------------------------------------------
+
+VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta)(?:\.(\d+))?(?:\.(\d+))?)?(?![.\d])")
+
+
+def parse_version(s):
+    """'2.1.346', '0.177.1', '0.178.0-alpha.2' or a Codex release dir name
+    ('0.174.0-x86_64-unknown-linux-musl') -> comparable tuple, else None."""
+    m = VER_RE.match(s or "")
+    if not m:
+        return None
+    pre = {"alpha": 0, "beta": 1, None: 2}[m.group(4)]
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), pre, int(m.group(5) or 0), int(m.group(6) or 0))
+
+
+def version_str(s):
+    m = VER_RE.match(s or "")
+    return m.group(0) if m else s
+
+
+def is_older(running, installed):
+    """True / False, or None when either version is unknown."""
+    r, i = parse_version(running), parse_version(installed)
+    if r is None or i is None:
+        return None
+    return r < i
+
+
+def _under(path, root):
+    try:
+        return os.path.commonpath([os.path.realpath(path), os.path.realpath(root)]) == os.path.realpath(root)
+    except ValueError:
+        return False
+
+
+def claude_version_of(exe):
+    """Version of a native-install claude binary path, else None."""
+    if not exe:
+        return None
+    real = os.path.realpath(exe)
+    if os.path.dirname(real) != os.path.realpath(CLAUDE_VERSIONS):
+        return None
+    return os.path.basename(real) if parse_version(os.path.basename(real)) else None
+
+
+def codex_release_of(path):
+    """(package root, release dir name) for a path inside ~/.codex/packages/<pkg>/releases/<rel>/, else None."""
+    if not path:
+        return None
+    real = os.path.realpath(path)
+    root = os.path.realpath(CODEX_PACKAGES)
+    if not _under(real, root):
+        return None
+    parts = os.path.relpath(real, root).split(os.sep)
+    if len(parts) < 3 or parts[1] != "releases" or not parse_version(parts[2]):
+        return None
+    return parts[0], parts[2]
+
+
+def codex_version_of(exe):
+    r = codex_release_of(exe)
+    return version_str(r[1]) if r else None
+
+
+def installed_claude():
+    """The version the launcher points at; None for a custom launcher or another install method."""
+    return claude_version_of(CLAUDE_LINK) if os.path.islink(CLAUDE_LINK) else None
+
+
+def installed_codex():
+    r = codex_release_of(CODEX_LINK) if os.path.exists(CODEX_LINK) else None
+    return version_str(r[1]) if r and r[0] == "standalone" else None
+
+
+def claude_bin():
+    return CLAUDE_LINK if os.access(CLAUDE_LINK, os.X_OK) else "claude"
+
+
+def codex_bin():
+    return CODEX_LINK if os.access(CODEX_LINK, os.X_OK) else "codex"
+
+
+# --- processes -------------------------------------------------------------------
+
+def _boot_time():
+    try:
+        with open("/proc/stat") as f:
+            for ln in f:
+                if ln.startswith("btime "):
+                    return int(ln.split()[1])
+    except OSError:
+        pass
+    return 0
+
+
+def proc_table():
+    """pid -> {pid, ppid, comm, state, start (epoch s), argv, exe} for this user's processes."""
+    uid, bt, clk = os.getuid(), _boot_time(), os.sysconf("SC_CLK_TCK")
+    out = {}
+    for n in os.listdir("/proc"):
+        if not n.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{n}").st_uid != uid:
+                continue
+            with open(f"/proc/{n}/stat") as f:
+                raw = f.read()
+            comm = raw[raw.index("(") + 1:raw.rindex(")")]
+            fields = raw[raw.rindex(")") + 2:].split()
+            with open(f"/proc/{n}/cmdline", "rb") as f:
+                argv = [a.decode(errors="replace") for a in f.read().split(b"\0")[:-1]]
+        except (OSError, ValueError, IndexError):
+            continue
+        try:
+            exe = os.readlink(f"/proc/{n}/exe")
+            if exe.endswith(" (deleted)"):
+                exe = exe[:-len(" (deleted)")]
+        except OSError:
+            exe = None
+        out[int(n)] = {"pid": int(n), "ppid": int(fields[1]), "comm": comm, "state": fields[0],
+                       "start": bt + int(fields[19]) / clk, "argv": argv, "exe": exe}
+    return out
+
+
+def pid_alive(pid, start):
+    """The same process (pid and start time) is still running."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            raw = f.read()
+        fields = raw[raw.rindex(")") + 2:].split()
+        return fields[0] != "Z" and abs(_boot_time() + int(fields[19]) / os.sysconf("SC_CLK_TCK") - start) < 2
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def is_work_child(p, now, idle=IDLE_SECS):
+    """A child process that means the session is doing something: a shell (Claude's
+    Bash tool, a background task), a sandbox wrapper, or anything started recently.
+    Long-lived non-shell children (MCP servers, Codex's code-mode host) are not."""
+    if p.get("state") == "Z":
+        return False
+    if p["comm"] in SHELLS or p["comm"].startswith(WORK_PREFIXES):
+        return True
+    if any("shell-snapshots" in a for a in p.get("argv", [])):
+        return True
+    return now - p["start"] < idle
+
+
+def work_children(pid, table, now, idle=IDLE_SECS):
+    return [f"{c['comm']} (pid {c['pid']}, started {ago(now - c['start'])} ago)"
+            for c in table.values() if c["ppid"] == pid and is_work_child(c, now, idle)]
+
+
+# --- transcripts -----------------------------------------------------------------
+
+def read_tail(path, nbytes=524288):
+    """(lines, truncated) of the end of a JSONL file; ([], False) when unreadable."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - nbytes))
+            data = f.read().decode(errors="replace")
+    except OSError:
+        return [], False
+    lines = data.splitlines()
+    if size > nbytes:
+        return lines[1:], True
+    return lines, False
+
+
+def _iso(ts):
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def last_timestamp(lines):
+    best = None
+    for ln in lines[-400:]:
+        try:
+            ts = json.loads(ln).get("timestamp")
+        except (ValueError, AttributeError):
+            continue
+        t = _iso(ts) if ts else None
+        if t and (best is None or t > best):
+            best = t
+    return best
+
+
+def _user_text(e):
+    c = (e.get("message") or {}).get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "\n".join(b.get("text", "") for b in c if isinstance(b, dict))
+    return ""
+
+
+def claude_turn(lines, truncated=False):
+    """'closed' when the last turn in a Claude transcript has finished, 'open'
+    when one is in progress or waiting on a tool/permission, 'unknown' if the
+    tail doesn't say."""
+    for ln in reversed(lines):
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        t = e.get("type")
+        if t not in ("user", "assistant", "system") or e.get("isSidechain"):
+            continue
+        if t == "system":
+            sub = e.get("subtype")
+            if sub in CLAUDE_CLOSED_SYS:
+                return "closed"
+            if sub == "api_error":
+                return "open"          # retrying mid-turn
+            continue                   # informational, compact_boundary, ...
+        if t == "assistant":
+            return "closed" if e.get("isApiErrorMessage") else "open"
+        if e.get("isCompactSummary") or e.get("isVisibleInTranscriptOnly"):
+            continue
+        text = _user_text(e)
+        if "[Request interrupted by user" in text:
+            return "closed"
+        if text.lstrip().startswith(("<local-command-stdout>", "<local-command-stderr>")):
+            return "closed"
+        if e.get("isMeta"):
+            continue
+        return "open"
+    return "unknown"
+
+
+def codex_turn(lines, truncated=False):
+    for ln in reversed(lines):
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        if e.get("type") != "event_msg":
+            continue
+        t = (e.get("payload") or {}).get("type")
+        if t in CODEX_OPEN:
+            return "open"
+        if t in CODEX_CLOSED:
+            return "closed"
+    return "unknown" if truncated else "closed"
+
+
+def claude_transcript(sid):
+    paths = glob.glob(os.path.join(CLAUDE_PROJECTS, "*", f"{sid}.jsonl"))
+    return max(paths, key=os.path.getmtime) if paths else None
+
+
+def claude_activity(sid):
+    """(turn state, last activity epoch or None) for a Claude session id."""
+    path = claude_transcript(sid)
+    if not path:
+        return "unknown", None
+    lines, trunc = read_tail(path)
+    last = last_timestamp(lines)
+    for sub in glob.glob(os.path.join(os.path.dirname(path), sid, "subagents", "*.jsonl")):
+        try:
+            m = os.path.getmtime(sub)
+        except OSError:
+            continue
+        last = m if last is None else max(last, m)
+    return claude_turn(lines, trunc), last
+
+
+def codex_activity(rollout):
+    lines, trunc = read_tail(rollout)
+    if not lines:
+        return "unknown", None
+    return codex_turn(lines, trunc), last_timestamp(lines)
+
+
+# --- tmux panes --------------------------------------------------------------------
+
+def sgr_dim(params, dim):
+    """Whether text is faint after an SGR sequence with these parameters."""
+    codes = [int(c) if c.isdigit() else 0 for c in re.split("[;:]", params or "0")]
+    i = 0
+    while i < len(codes):
+        c = codes[i]
+        if c in (38, 48, 58):          # extended colour: skip its arguments
+            i += 3 if i + 1 < len(codes) and codes[i + 1] == 5 else 5 if i + 1 < len(codes) and codes[i + 1] == 2 else 1
+            continue
+        if c in (0, 22):
+            dim = False
+        elif c == 2:
+            dim = True
+        i += 1
+    return dim
+
+
+def composer(screen, glyphs):
+    """'empty', 'draft' or 'unknown': the prompt line of a captured screen
+    (`capture-pane -e`). Placeholder suggestions are drawn dim (SGR 2); any
+    other visible text after the prompt glyph is a draft."""
+    for raw in reversed(screen.splitlines()):
+        plain = ESC.sub("", raw).replace("\xa0", " ")
+        s = plain.lstrip(" │|")
+        if not s or s[0] not in glyphs or (len(s) > 1 and s[1] != " "):
+            continue
+        # walk the escaped line from just after the glyph
+        idx = raw.find(s[0])
+        rest = raw[idx + 1:]
+        dim, pos = False, 0
+        for m in SGR.finditer(rest):
+            seg = ESC.sub("", rest[pos:m.start()]).replace("\xa0", " ").rstrip("│| ")
+            if seg.strip() and not dim:
+                return "draft"
+            dim = sgr_dim(m.group(1), dim)
+            pos = m.end()
+        seg = ESC.sub("", rest[pos:]).replace("\xa0", " ").rstrip("│| ")
+        if seg.strip() and not dim:
+            return "draft"
+        return "empty"
+    return "unknown"
+
+
+def screen_facts(screen, glyphs):
+    visible = "\n".join(ESC.sub("", l) for l in screen.splitlines()[-30:])
+    return {"composer": composer(screen, glyphs), "dialog": bool(DIALOG_RE.search(visible)),
+            "busyHint": bool(BUSY_RE.search(visible))}
+
+
+def pane_info(pane_id, glyphs):
+    t = tk()
+    fmt = SEP.join(["#{pane_id}", "#{pane_pid}", "#{pane_in_mode}", "#{session_name}", "#{window_index}",
+                    "#{pane_index}", "#{pane_dead}"])
+    r = t.tmux("display-message", "-p", "-t", pane_id, fmt)
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    f = r.stdout.strip().replace("\\037", SEP).split(SEP)
+    if len(f) != 7 or f[0] != pane_id:
+        return None
+    last_key = None
+    rc = t.tmux("list-clients", "-F", SEP.join(["#{client_session}", "#{client_activity}"]))
+    for ln in rc.stdout.splitlines():
+        parts = ln.replace("\\037", SEP).split(SEP)
+        if len(parts) == 2 and parts[0] == f[3] and parts[1].isdigit():
+            last_key = max(last_key or 0, int(parts[1]))
+    cap = t.tmux("capture-pane", "-p", "-e", "-t", pane_id)
+    info = {"pane": pane_id, "panePid": int(f[1]), "inMode": f[2] == "1", "target": f"{f[3]}:{f[4]}.{f[5]}",
+            "dead": f[6] == "1", "lastKey": last_key}
+    info.update(screen_facts(cap.stdout if cap.returncode == 0 else "", glyphs))
+    try:
+        info["shellCwd"] = os.path.realpath(os.readlink(f"/proc/{info['panePid']}/cwd"))
+    except OSError:
+        info["shellCwd"] = None
+    return info
+
+
+def pane_by_pid(table):
+    """pane_pid -> pane id, for every pane on the default tmux server."""
+    r = tk().tmux("list-panes", "-a", "-F", SEP.join(["#{pane_id}", "#{pane_pid}"]))
+    out = {}
+    for ln in r.stdout.splitlines() if r.returncode == 0 else []:
+        parts = ln.replace("\\037", SEP).split(SEP)
+        if len(parts) == 2 and parts[1].isdigit():
+            out[int(parts[1])] = parts[0]
+    return out
+
+
+def skip_list():
+    try:
+        with open(SKIP_FILE) as f:
+            return {ln.strip() for ln in f if ln.strip() and not ln.startswith("#")}
+    except OSError:
+        return set()
+
+
+# --- the decision (pure, tested) ---------------------------------------------------------
+
+def decide(c, now, idle=IDLE_SECS):
+    """(action, reason) for one candidate: 'restart', 'skip' or 'current'.
+
+    The invariant: 'restart' only when every check passed and every fact it
+    needs is known. A missing fact is a skip, never a restart."""
+    inst, run = c.get("installed"), c.get("running")
+    older = is_older(run, inst)
+    if older is None:
+        return "skip", f"version unknown (running {run}, installed {inst})"
+    if not older:
+        return "current", f"running {run}"
+    if c.get("optedOut"):
+        return "skip", "listed in auto-restart-skip"
+    if c.get("unsupported"):
+        return "skip", c["unsupported"]
+    if c.get("limitPending"):
+        return "skip", "waiting for a usage-limit resume"
+    if "status" in c and c["status"] not in IDLE_STATUS:
+        return "skip", f"status {c['status']!r}"
+    if "state" in c and c["state"] not in IDLE_STATES:
+        return "skip", f"turn state {c['state']!r}"
+    if c.get("turn") != "closed":
+        return "skip", f"turn {c.get('turn') or 'unknown'}"
+    last = c.get("lastActivity")
+    if not isinstance(last, (int, float)):
+        return "skip", "no activity record"
+    if now - last < idle:
+        return "skip", f"active {ago(now - last)} ago"
+    if c.get("workChildren") is None:
+        return "skip", "child processes unknown"
+    if c["workChildren"]:
+        return "skip", "running " + ", ".join(c["workChildren"][:3])
+    if "pane" in c:
+        p = c["pane"]
+        if not p:
+            return "skip", "tmux pane not found"
+        if not p.get("shellParent"):
+            return "skip", "not started from the pane's shell"
+        if not p.get("cwdMatch"):
+            return "skip", "session folder differs from the pane shell's folder"
+        if p.get("dead"):
+            return "skip", "pane is dead"
+        if p.get("inMode"):
+            return "skip", "pane is in copy mode"
+        if not isinstance(p.get("lastKey"), (int, float)) and p.get("lastKey") is not None:
+            return "skip", "tmux activity unknown"
+        if p.get("lastKey") and now - p["lastKey"] < idle:
+            return "skip", f"typed into tmux {ago(now - p['lastKey'])} ago"
+        if p.get("busyHint"):
+            return "skip", "screen shows a turn in progress"
+        if p.get("dialog"):
+            return "skip", "a dialog is open"
+        if p.get("composer") != "empty":
+            return "skip", "unsent text in the prompt" if p.get("composer") == "draft" else "prompt not visible"
+    return "restart", f"{run} -> {inst}, idle {ago(now - last)}"
+
+
+# --- gathering candidates ------------------------------------------------------------
+
+def attach_clients(table, a):
+    """`claude attach` processes showing this background session."""
+    keys = {a.get("id"), a.get("name"), a.get("sessionId")} - {None}
+    return [p["pid"] for p in table.values()
+            if claude_version_of(p.get("exe")) and "attach" in p["argv"][1:3] and keys & set(p["argv"])]
+
+
+def gather_claude_bg(table, now, inst, skips, agents):
+    out = []
+    if agents is None:
+        log("claude agents --json failed; background sessions not checked")
+        return out
+    for a in agents:
+        if a.get("kind") != "background" or not a.get("pid") or not a.get("id"):
+            continue
+        pid = a["pid"]
+        p = table.get(pid)
+        sid = a.get("sessionId")
+        turn, last = claude_activity(sid) if sid else ("unknown", None)
+        out.append({"kind": "claude-bg", "id": a["id"], "sessionId": sid, "name": a.get("name"),
+                    "pid": pid, "start": p["start"] if p else None,
+                    "running": claude_version_of(p["exe"]) if p else None, "installed": inst,
+                    "status": a.get("status"), "state": a.get("state"), "turn": turn, "lastActivity": last,
+                    "workChildren": work_children(pid, table, now) if p else None,
+                    "unsupported": "open in a terminal (claude attach)" if attach_clients(table, a) else None,
+                    "optedOut": bool({a["id"], sid, a.get("name")} & skips)})
+    return out
+
+
+def gather_claude_tmux(table, now, inst, skips, agents):
+    t = tk()
+    out = []
+    limits = t.read_map(t.LIMITS) or {}
+    bg_sids = {a.get("sessionId") for a in agents or [] if a.get("kind") == "background"}
+    for pane, s in t.live_claude_by_pane().items():
+        pid, sid = s["pid"], s["sessionId"]
+        p = table.get(pid)
+        sub = p["argv"][1] if p and len(p["argv"]) > 1 else None
+        if agents is None:
+            problem = "claude agents --json failed; can't rule out a background session"
+        elif sid in bg_sids or sub in ("attach", "agents", "logs"):
+            problem = "shows a background session, not its own"
+        else:
+            problem = None
+        sf = read_json(os.path.join(CLAUDE_SESSIONS, f"{pid}.json"), {}) or {}
+        cwd = sf.get("cwd")
+        pi = pane_info(pane, ("❯", ">"))
+        if pi:
+            shell = table.get(pi["panePid"])
+            pi["shellParent"] = bool(p and shell and p["ppid"] == pi["panePid"] and shell["comm"] in SHELLS)
+            pi["cwdMatch"] = bool(cwd and pi.get("shellCwd") and os.path.realpath(cwd) == pi["shellCwd"])
+        turn, last = claude_activity(sid)
+        lim = limits.get(sid)
+        out.append({"kind": "claude-tmux", "id": sid, "sessionId": sid, "name": s.get("name"), "pid": pid,
+                    "start": p["start"] if p else None,
+                    "running": claude_version_of(p["exe"]) if p else None, "installed": inst,
+                    "status": s.get("status"), "turn": turn, "lastActivity": last,
+                    "workChildren": work_children(pid, table, now) if p else None,
+                    "limitPending": bool(lim and not lim.get("fired")), "pane": pi, "unsupported": problem,
+                    "resume": {"target": pi["target"] if pi else None, "cwd": cwd, "sessionId": sid,
+                               "name": s.get("name"), "args": t.claude_args(pid)},
+                    "optedOut": bool({sid, s.get("name")} & skips)})
+    return out
+
+
+def codex_tui_args(argv):
+    """(thread id from the command line or None, flags to replay, problem or None)."""
+    rest, i, keep, tid, sub = argv[1:], 0, [], None, None
+    while i < len(rest):
+        a = rest[i]
+        name = a.split("=", 1)[0]
+        if name in CODEX_UNREPLAYABLE:
+            return None, [], "started with --image"
+        if name in CODEX_VALUE_FLAGS:
+            n = 1 if "=" in a else 2
+            keep.extend(rest[i:i + n]); i += n
+        elif name in CODEX_DROP_FLAGS:
+            i += 1
+        elif a.startswith("-"):
+            keep.append(a); i += 1
+        elif sub is None and a in CODEX_NOT_TUI:
+            return None, [], f"`codex {a}` is not the interactive TUI"
+        elif sub is None and a == "resume":
+            sub = "resume"; i += 1
+        else:
+            if sub == "resume" and tid is None and UUID_RE.fullmatch(a):
+                tid = a
+            i += 1        # a prompt or session name: not replayed
+    return tid, keep, None
+
+
+def codex_threads_since(cwd, since):
+    """Interactive Codex threads in `cwd` touched since `since` (epoch s), from the state DB."""
+    import sqlite3
+    dbs = sorted(glob.glob(os.path.join(CODEX_HOME, "state_*.sqlite")))
+    if not dbs:
+        return None
+    try:
+        db = sqlite3.connect(f"file:{dbs[-1]}?mode=ro", uri=True, timeout=5)
+        rows = db.execute("select id, rollout_path, source from threads where cwd = ? and archived = 0 "
+                          "and updated_at >= ?", (cwd, int(since) - 5)).fetchall()
+        db.close()
+    except Exception:
+        return None
+    return [(r[0], r[1]) for r in rows if r[2] in ("cli", "tui")]
+
+
+def open_rollouts(pid):
+    out = []
+    try:
+        names = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return None
+    for n in names:
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{n}")
+        except OSError:
+            continue
+        if os.path.basename(target).startswith("rollout-") and target.endswith(".jsonl") and _under(target, CODEX_SESSIONS):
+            out.append(target)
+    return sorted(set(out))
+
+
+def is_codex_exe(p):
+    return bool(p.get("exe") and (codex_release_of(p["exe"]) or os.path.basename(p["exe"]) == "codex"))
+
+
+def gather_codex_tmux(table, now, inst, skips):
+    out = []
+    panes = pane_by_pid(table)
+    for p in table.values():
+        if not is_codex_exe(p) or p["ppid"] not in panes:
+            continue
+        tid, keep, problem = codex_tui_args(p["argv"])
+        if problem and "not the interactive TUI" in problem:
+            continue
+        pane = panes[p["ppid"]]
+        pi = pane_info(pane, ("›", ">"))
+        try:
+            cwd = os.path.realpath(os.readlink(f"/proc/{p['pid']}/cwd"))
+        except OSError:
+            cwd = None
+        if pi:
+            shell = table.get(pi["panePid"])
+            pi["shellParent"] = bool(shell and shell["comm"] in SHELLS)
+            pi["cwdMatch"] = bool(cwd and pi.get("shellCwd") == cwd)
+        rollout = None
+        if not problem:
+            opened = open_rollouts(p["pid"]) or []
+            if tid is None and len(opened) == 1:      # --no-daemon: the TUI writes its own rollout
+                ids = UUID_RE.findall(os.path.basename(opened[0]))
+                tid, rollout = (ids[-1], opened[0]) if ids else (None, None)
+            if tid is None and cwd:
+                rows = codex_threads_since(cwd, p["start"])
+                if rows and len(rows) == 1:
+                    tid, rollout = rows[0]
+                elif rows:
+                    problem = f"{len(rows)} Codex threads in this folder since it started; can't tell which"
+            if tid and not rollout:
+                hits = glob.glob(os.path.join(CODEX_SESSIONS, "*", "*", "*", f"rollout-*{tid}.jsonl"))
+                rollout = hits[0] if hits else None
+            if not tid:
+                problem = problem or "Codex thread id unknown"
+        turn, last = codex_activity(rollout) if rollout else ("unknown", None)
+        out.append({"kind": "codex-tmux", "id": tid or f"pid {p['pid']}", "name": None, "pid": p["pid"],
+                    "start": p["start"], "running": codex_version_of(p["exe"]), "installed": inst,
+                    "turn": turn, "lastActivity": last, "workChildren": work_children(p["pid"], table, now),
+                    "unsupported": problem, "pane": pi,
+                    "resume": {"target": pi["target"] if pi else None, "cwd": cwd, "threadId": tid, "args": keep},
+                    "optedOut": bool({tid} & skips)})
+    return out
+
+
+def gather_codex_server(table, now, inst, skips):
+    """The long-lived Codex app-server (Codex Desktop over SSH, and the TUI by default)."""
+    out = []
+    for p in table.values():
+        if not is_codex_exe(p) or "app-server" not in p["argv"]:
+            continue
+        after = p["argv"][p["argv"].index("app-server") + 1:]
+        if after and not after[0].startswith("-"):
+            continue      # proxy, daemon <verb>, generate-*: not the server itself
+        rel = codex_release_of(p["exe"])
+        managed = bool(rel and rel[0] == "app-server-daemon")
+        opened = open_rollouts(p["pid"])
+        turns, last = [], None
+        for r in (opened or []):
+            tr, ts = codex_activity(r)
+            turns.append(tr)
+            if ts:
+                last = ts if last is None else max(last, ts)
+        # Any rollout written lately, even one the server no longer holds open.
+        for day in sorted(glob.glob(os.path.join(CODEX_SESSIONS, "*", "*", "*")))[-2:]:
+            for r in glob.glob(os.path.join(day, "rollout-*.jsonl")):
+                try:
+                    m = os.path.getmtime(r)
+                except OSError:
+                    continue
+                if now - m < 86400 and r not in (opened or []):
+                    tr, _ = codex_activity(r)
+                    turns.append(tr)
+                last = m if last is None else max(last, m)
+        if opened is None:
+            turn = "unknown"
+        elif "open" in turns:
+            turn = "open"
+        elif "unknown" in turns:
+            turn = "unknown"
+        else:
+            turn = "closed"
+        if last is None:
+            last = p["start"]      # nothing ever written: idle since it started
+        clients = len(codex_proxies(table))
+        out.append({"kind": "codex-app-server", "id": f"pid {p['pid']}", "name": f"{clients} client(s)",
+                    "pid": p["pid"], "start": p["start"], "running": codex_version_of(p["exe"]),
+                    "installed": inst, "turn": turn, "lastActivity": last,
+                    "workChildren": work_children(p["pid"], table, now),
+                    "unsupported": "managed by `codex app-server daemon`, which updates it" if managed else None,
+                    "optedOut": "codex-app-server" in skips})
+    return out
+
+
+def claude_daemon(inst):
+    try:
+        r = subprocess.run([claude_bin(), "daemon", "status"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return {"running": False}
+    v = re.search(r"^version:\s*(\S+)", r.stdout, re.M)
+    pid = re.search(r"^pid:\s*(\d+)", r.stdout, re.M)
+    return {"running": True, "version": v.group(1) if v else None, "pid": int(pid.group(1)) if pid else None,
+            "pending": bool(v and is_older(v.group(1), inst))}
+
+
+def plan(now=None):
+    now = time.time() if now is None else now
+    table = proc_table()
+    skips = skip_list()
+    ci, xi = installed_claude(), installed_codex()
+    cands = []
+    if ci:
+        agents = tk().agents()
+        cands += gather_claude_bg(table, now, ci, skips, agents)
+        cands += gather_claude_tmux(table, now, ci, skips, agents)
+    if xi:
+        cands += gather_codex_tmux(table, now, xi, skips)
+        cands += gather_codex_server(table, now, xi, skips)
+    for c in cands:
+        c["action"], c["reason"] = decide(c, now)
+    return {"time": int(now * 1000), "claude": {"installed": ci, "daemon": claude_daemon(ci) if ci else None},
+            "codex": {"installed": xi}, "candidates": cands}
+
+
+# --- acting ---------------------------------------------------------------------
+
+def detached(args):
+    """Run a command that may start a long-lived daemon outside this unit's
+    cgroup, so systemd doesn't kill it when the oneshot ends."""
+    if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+        return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--"] + args
+    return args
+
+
+def recheck(c):
+    """Gather the same candidate again and decide again, just before acting."""
+    now = time.time()
+    table = proc_table()
+    if c["pid"] not in table or not pid_alive(c["pid"], c["start"]):
+        return "skip", "process gone"
+    skips = skip_list()
+    if c["kind"].startswith("claude"):
+        agents = tk().agents()
+        g = {"claude-bg": gather_claude_bg, "claude-tmux": gather_claude_tmux}[c["kind"]]
+        found = g(table, now, c["installed"], skips, agents)
+    else:
+        g = {"codex-tmux": gather_codex_tmux, "codex-app-server": gather_codex_server}[c["kind"]]
+        found = g(table, now, c["installed"], skips)
+    for n in found:
+        if n["pid"] == c["pid"]:
+            c.update(n)
+            return decide(n, now)
+    return "skip", "not found on re-check"
+
+
+def wait_for(fn, timeout, step=0.5):
+    end = time.time() + timeout
+    while time.time() < end:
+        v = fn()
+        if v:
+            return v
+        time.sleep(step)
+    return fn()
+
+
+def restart_claude_bg(c):
+    d = claude_daemon(c["installed"])
+    if not d or not d.get("running"):
+        return False, "Claude daemon not running; not starting one from here"
+    r = subprocess.run(detached([claude_bin(), "respawn", c["id"]]), capture_output=True, text=True, timeout=180)
+    if r.returncode != 0:
+        return False, f"claude respawn failed: {(r.stdout + r.stderr).strip()[-200:]}"
+
+    def back():
+        for a in tk().agents() or []:
+            if a.get("id") == c["id"] and a.get("pid") and a["pid"] != c["pid"]:
+                return a
+        return None
+    a = wait_for(back, 90, 3)
+    if not a:
+        return False, "respawned, but the session didn't come back within 90 s"
+    v = claude_version_of(os.path.realpath(f"/proc/{a['pid']}/exe"))
+    return True, f"respawned as pid {a['pid']} on {v}"
+
+
+def type_line(pane, line):
+    t = tk()
+    t.tmux("send-keys", "-t", pane, "-l", line)
+    t.tmux("send-keys", "-t", pane, "Enter")
+
+
+def pane_shell_ready(pane):
+    ps = tk().panes() or {}
+    p = ps.get(pane)
+    return bool(p and p["command"] in SHELLS)
+
+
+def restart_claude_tmux(c):
+    t = tk()
+    pane = c["pane"]["pane"]
+    e = dict(c["resume"])
+    e["cwd"] = c["pane"]["shellCwd"]
+    line = t.claude_cmd(e)
+    # Keep tmux-keeper's save from writing a map without this pane meanwhile.
+    os.makedirs(t.STATE, mode=0o700, exist_ok=True)
+    with open(t.MARK, "w") as f:
+        f.write(time.strftime("%Y-%m-%dT%H:%M:%S%z\n"))
+    os.kill(c["pid"], signal.SIGTERM)
+    if not wait_for(lambda: not pid_alive(c["pid"], c["start"]), 30):
+        return False, f"pid {c['pid']} did not exit after SIGTERM; left alone"
+    if not wait_for(lambda: pane_shell_ready(pane), 15):
+        return False, "Claude exited but the pane is not back at a shell; resume not typed"
+    type_line(pane, line)
+    sid = c["sessionId"]
+    hit = wait_for(lambda: any(v["sessionId"] == sid for v in t.live_claude_by_pane().values()), 60, 2)
+    if not hit:
+        return False, f"typed `{line}` but the session didn't register within 60 s"
+    return True, f"resumed in {pane}: {line}"
+
+
+def restart_codex_tmux(c):
+    pane = c["pane"]["pane"]
+    r = c["resume"]
+    line = shlex.join([codex_bin(), "resume", r["threadId"], *r["args"]])
+    t = tk()
+    t.tmux("send-keys", "-t", pane, "C-c")
+    time.sleep(0.5)
+    t.tmux("send-keys", "-t", pane, "C-c")
+    if not wait_for(lambda: not pid_alive(c["pid"], c["start"]), 15):
+        os.kill(c["pid"], signal.SIGTERM)
+        if not wait_for(lambda: not pid_alive(c["pid"], c["start"]), 15):
+            return False, f"pid {c['pid']} did not exit; left alone"
+    if not wait_for(lambda: pane_shell_ready(pane), 15):
+        return False, "Codex exited but the pane is not back at a shell; resume not typed"
+    type_line(pane, line)
+    return True, f"resumed in {pane}: {line}"
+
+
+def codex_proxies(table):
+    return [q for q in table.values() if is_codex_exe(q) and q["argv"][1:3] == ["app-server", "proxy"]]
+
+
+def restart_codex_server(c):
+    """SIGTERM the server, then the `app-server proxy` processes that were
+    connected to it. The client (Codex Desktop over SSH) reconnects within
+    seconds and starts both again from the new release (seen on a host
+    going 0.159.2 -> 0.177.1)."""
+    proxies = codex_proxies(proc_table())
+    os.kill(c["pid"], signal.SIGTERM)
+    if not wait_for(lambda: not pid_alive(c["pid"], c["start"]), 30):
+        return False, f"pid {c['pid']} did not exit after SIGTERM; left alone"
+    for q in proxies:
+        if pid_alive(q["pid"], q["start"]):
+            try:
+                os.kill(q["pid"], signal.SIGTERM)
+            except OSError:
+                pass
+    return True, f"stopped with {len(proxies)} proxy process(es); the client starts the new version when it reconnects"
+
+
+ACTIONS = {"claude-bg": restart_claude_bg, "claude-tmux": restart_claude_tmux,
+           "codex-tmux": restart_codex_tmux, "codex-app-server": restart_codex_server}
+
+
+def label(c):
+    name = f" {c['name']}" if c.get("name") else ""
+    return f"{c['kind']} {c['id']}{name}"
+
+
+def restart_pass(dry, p=None):
+    p = p or plan()
+    results = []
+    d = (p["claude"] or {}).get("daemon") or {}
+    if d.get("pending"):
+        log(f"claude daemon on {d.get('version')}, installed {p['claude']['installed']}: "
+            "it restarts itself when the claude binary changes")
+    for c in p["candidates"]:
+        if c["action"] == "current":
+            continue
+        if c["action"] != "restart":
+            log(f"skip {label(c)} ({c.get('running')}): {c['reason']}")
+            continue
+        if dry:
+            log(f"would restart {label(c)}: {c['reason']}")
+            results.append({"target": label(c), "dryRun": True, "reason": c["reason"]})
+            continue
+        action, reason = recheck(c)
+        if action != "restart":
+            log(f"skip {label(c)} on re-check: {reason}")
+            continue
+        try:
+            ok, msg = ACTIONS[c["kind"]](c)
+        except Exception as ex:          # never let one session stop the pass
+            ok, msg = False, f"error: {ex}"
+        log(f"{'restarted' if ok else 'FAILED'} {label(c)}: {msg}")
+        results.append({"target": label(c), "ok": ok, "detail": msg})
+        if not ok:
+            tk().notify(f"auto-update: {label(c)}: {msg}"[:280], prio="high")
+        time.sleep(2)
+    return results
+
+
+# --- updating ------------------------------------------------------------------------
+
+def run_cmd(args, timeout, env=None):
+    try:
+        r = subprocess.run(detached(args), capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL, env=env)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        return None, str(ex)
+
+
+def child_env():
+    env = dict(os.environ)
+    bindir = os.path.dirname(CLAUDE_LINK)
+    if bindir not in env.get("PATH", "").split(":"):
+        # The Codex installer edits a shell profile when ~/.local/bin isn't on PATH.
+        env["PATH"] = bindir + ":" + env.get("PATH", "/usr/bin:/bin")
+    env["CODEX_NON_INTERACTIVE"] = "1"
+    return env
+
+
+def update_claude(dry):
+    before = installed_claude()
+    if not before:
+        log("claude: not a native install (~/.local/bin/claude -> ~/.local/share/claude/versions/); not updated")
+        return {"installed": None}
+    if dry:
+        log(f"claude: would run `claude update` (installed {before})")
+        return {"installed": before}
+    rc, out = run_cmd([claude_bin(), "update"], 600, child_env())
+    after = installed_claude()
+    if rc != 0:
+        log(f"claude: `claude update` failed (rc={rc}): {out[-300:]}")
+    elif after != before:
+        log(f"claude: updated {before} -> {after}")
+    else:
+        log(f"claude: up to date ({after})")
+    return {"installed": after, "before": before, "ok": rc == 0}
+
+
+def codex_latest():
+    import urllib.request
+    req = urllib.request.Request(CODEX_LATEST_URL, headers={"User-Agent": "claude-keeper"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            tag = json.load(r).get("tag_name") or ""
+    except Exception as ex:
+        log(f"codex: couldn't read the latest release ({ex})")
+        return None
+    v = tag[len("rust-v"):] if tag.startswith("rust-v") else tag
+    return v if parse_version(v) else None
+
+
+def update_codex(dry):
+    before = installed_codex()
+    if not before:
+        if os.path.exists(CODEX_LINK) or shutil.which("codex"):
+            log("codex: not a standalone install (~/.codex/packages/standalone); not updated")
+        return {"installed": None}
+    latest = codex_latest()
+    if latest is None or not is_older(before, latest):
+        if latest:
+            log(f"codex: up to date ({before})")
+        return {"installed": before, "latest": latest}
+    if dry:
+        log(f"codex: would run `codex update` ({before} -> {latest})")
+        return {"installed": before, "latest": latest}
+    rc, out = run_cmd([codex_bin(), "update"], 900, child_env())
+    after = installed_codex()
+    if rc != 0 or after == before:
+        log(f"codex: `codex update` failed (rc={rc}, still {after}): {out[-300:]}")
+    else:
+        log(f"codex: updated {before} -> {after}")
+    return {"installed": after, "before": before, "latest": latest, "ok": rc == 0 and after != before}
+
+
+# --- pruning -------------------------------------------------------------------------
+
+def paths_in_use(table):
+    """Executables and working directories of this user's processes, or None
+    when a process that might be Claude or Codex can't be inspected."""
+    used = set()
+    for p in table.values():
+        if p["exe"]:
+            used.add(os.path.realpath(p["exe"]))
+        elif p["state"] != "Z" and (p["comm"].startswith(("claude", "codex")) or p["comm"][:1].isdigit()):
+            return None
+        try:
+            used.add(os.path.realpath(os.readlink(f"/proc/{p['pid']}/cwd")))
+        except OSError:
+            pass
+    return used
+
+
+def prune_claude_plan(versions, current, used, keep_newest=KEEP_CLAUDE_NEWEST):
+    """Version file names (in CLAUDE_VERSIONS) that may be deleted."""
+    vs = sorted((v for v in versions if parse_version(v)), key=parse_version)
+    keep = set(vs[-keep_newest:]) | {current}
+    return [v for v in vs if v not in keep and os.path.join(os.path.realpath(CLAUDE_VERSIONS), v) not in used]
+
+
+def prune_codex_plan(releases, current, previous, used):
+    root = os.path.realpath(CODEX_RELEASES)
+    out = []
+    for r in releases:
+        if r in (current, previous) or not parse_version(r) or r.startswith("."):
+            continue
+        d = os.path.join(root, r)
+        if any(u == d or u.startswith(d + os.sep) for u in used):
+            continue
+        out.append(r)
+    return out
+
+
+def prune(dry):
+    table = proc_table()
+    used = paths_in_use(table)
+    if used is None:
+        log("prune: a process couldn't be inspected; nothing deleted")
+        return []
+    done = []
+    cur = installed_claude()
+    if cur and os.path.isdir(CLAUDE_VERSIONS):
+        names = [n for n in os.listdir(CLAUDE_VERSIONS)
+                 if os.path.isfile(os.path.join(CLAUDE_VERSIONS, n)) and not os.path.islink(os.path.join(CLAUDE_VERSIONS, n))]
+        for v in prune_claude_plan(names, cur, used):
+            path = os.path.join(CLAUDE_VERSIONS, v)
+            if dry:
+                log(f"prune: would delete claude {v}")
+            else:
+                try:
+                    os.unlink(path)
+                    log(f"prune: deleted claude {v}")
+                except OSError as ex:
+                    log(f"prune: claude {v}: {ex}")
+                    continue
+            done.append(f"claude {v}")
+    xcur = codex_release_of(CODEX_LINK) if os.path.exists(CODEX_LINK) else None
+    if xcur and xcur[0] == "standalone" and not os.path.exists(os.path.join(CODEX_STANDALONE, "install.lock.d")):
+        try:
+            with open(os.path.join(CODEX_STANDALONE, "selection-history")) as f:
+                hist = f.read().splitlines()
+        except OSError:
+            hist = []
+        prev = hist[1] if len(hist) > 1 else None
+        names = [n for n in os.listdir(CODEX_RELEASES)
+                 if os.path.isdir(os.path.join(CODEX_RELEASES, n)) and not os.path.islink(os.path.join(CODEX_RELEASES, n))
+                 and os.path.isfile(os.path.join(CODEX_RELEASES, n, "codex-package.json"))]
+        for r in prune_codex_plan(names, xcur[1], prev, used):
+            src = os.path.join(CODEX_RELEASES, r)
+            if dry:
+                log(f"prune: would delete codex {r}")
+                done.append(f"codex {r}")
+                continue
+            # Move it aside first so nothing new starts from it, then check again.
+            retired = os.path.join(CODEX_RELEASES, f".retired.keeper.{r}")
+            try:
+                os.rename(src, retired)
+            except OSError as ex:
+                log(f"prune: codex {r}: {ex}")
+                continue
+            used2 = paths_in_use(proc_table())
+            if used2 is None or any(u.startswith(os.path.realpath(src) + os.sep) or
+                                    u.startswith(os.path.realpath(retired) + os.sep) for u in used2):
+                os.rename(retired, src)
+                log(f"prune: codex {r} came into use; kept")
+                continue
+            shutil.rmtree(retired, ignore_errors=True)
+            log(f"prune: deleted codex {r}")
+            done.append(f"codex {r}")
+    return done
+
+
+# --- commands ---------------------------------------------------------------------
+
+def locked():
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(LOCK_FILE, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("another run is in progress")
+        sys.exit(0)
+    return fd
+
+
+def summary(c):
+    keys = ("kind", "id", "name", "pid", "running", "installed", "action", "reason")
+    return {k: c.get(k) for k in keys}
+
+
+def cmd_run(dry, do_update=True, do_restart=True):
+    if os.path.exists(NO_UPDATE):
+        log("off (~/.config/tmux-keeper/no-auto-update)")
+        return 0
+    dry = dry or os.path.exists(DRY_FLAG)
+    _lock = locked()
+    state = {"time": int(time.time() * 1000), "dryRun": dry}
+    if do_update:
+        state["claude"] = update_claude(dry)
+        state["codex"] = update_codex(dry)
+    if do_restart:
+        p = plan()
+        state["claudeDaemon"] = p["claude"]["daemon"]
+        state["candidates"] = [summary(c) for c in p["candidates"]]
+        state["actions"] = restart_pass(dry, p)
+        state["pruned"] = prune(dry)
+        if not dry:
+            # what is still pending after this pass
+            q = plan()
+            state["candidates"] = [summary(c) for c in q["candidates"]]
+    prev = read_json(STATE_FILE, {}) or {}
+    if not do_update:
+        for k in ("claude", "codex"):
+            if k in prev:
+                state[k] = prev[k]
+    write_json(STATE_FILE, state)
+    return 0
+
+
+def cmd_plan(as_json):
+    p = plan()
+    if as_json:
+        p["candidates"] = [summary(c) for c in p["candidates"]]
+        print(json.dumps(p, indent=1, sort_keys=True))
+        return 0
+    d = p["claude"]["daemon"] or {}
+    print(f"claude {p['claude']['installed'] or '-'}  (daemon {d.get('version') or 'not running'})")
+    print(f"codex  {p['codex']['installed'] or '-'}")
+    for c in p["candidates"]:
+        print(f"  {c['action']:8} {label(c)} [{c.get('running')}]: {c['reason']}")
+    return 0
+
+
+def cmd_status():
+    if os.path.exists(NO_UPDATE):
+        print("auto-update: off (~/.config/tmux-keeper/no-auto-update)")
+    else:
+        print("auto-update: on" + (", dry run only (~/.config/tmux-keeper/auto-update-dry-run)"
+                                   if os.path.exists(DRY_FLAG) else ""))
+    st = read_json(STATE_FILE, {}) or {}
+    if st.get("time"):
+        print(f"last run:   {time.strftime('%Y-%m-%d %H:%M', time.localtime(st['time'] / 1000))}"
+              + (" (dry run)" if st.get("dryRun") else ""))
+    print(f"claude:     {installed_claude() or 'not a native install'}")
+    x = installed_codex()
+    latest = (st.get("codex") or {}).get("latest")
+    print(f"codex:      {x or 'not a standalone install'}"
+          + (f" (latest {latest} at last run)" if latest and x and is_older(x, latest) else ""))
+    pend = [c for c in st.get("candidates", []) if c.get("action") in ("restart", "skip")]
+    if pend:
+        print(f"pending:    {len(pend)} session(s) on an older version (at last run):")
+        for c in pend:
+            print(f"  {c['kind']} {c['id']}{' ' + c['name'] if c.get('name') else ''} [{c.get('running')}]: "
+                  f"{c['action']} - {c['reason']}")
+    elif st.get("time"):
+        print("pending:    none")
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "status"
+    dry = "--dry-run" in args
+    if cmd == "run":
+        return cmd_run(dry)
+    if cmd == "update":
+        return cmd_run(dry, do_restart=False)
+    if cmd == "restart":
+        return cmd_run(dry, do_update=False)
+    if cmd == "plan":
+        return cmd_plan("--json" in args)
+    if cmd == "status":
+        return cmd_status()
+    print(__doc__)
+    return 0 if cmd in ("-h", "--help", "help") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

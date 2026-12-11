@@ -48,6 +48,15 @@ claude-mgr status
              "lastEvent": {"time": 1794600000000, "message": "proactive refresh succeeded"}},
   "signIn": null
  },
+ "updates": {
+  "enabled": true, "dryRun": false, "lastRun": 1794699000000,
+  "claude": {"installed": "2.1.346", "daemon": "2.1.346"},
+  "codex": {"installed": "0.177.1", "latest": "0.177.1"},
+  "pending": [
+   {"kind": "claude-tmux", "id": "1a2b3c4d-....", "name": "refactor-auth", "running": "2.1.332",
+    "installed": "2.1.346", "action": "skip", "reason": "unsent text in the prompt"}
+  ]
+ },
  "sessions": [
   {
    "id": "1a2b3c4d",
@@ -64,7 +73,9 @@ claude-mgr status
    "startedAt": 1794690000000,
    "tmux": null,
    "remoteControlUrl": "https://claude.ai/code/session_...",
-   "claudeVersion": "2.1.325"
+   "claudeVersion": "2.1.325",
+   "runningVersion": "2.1.325",
+   "updatePending": false
   }
  ]
 }
@@ -76,6 +87,7 @@ claude-mgr status
 | `keeperVersion` | The installed claude-keeper version, or `null` when claude-mgr was installed by hand. |
 | `projectsDir` | Where `create` makes folders (`$CLAUDE_MGR_PROJECTS`, default `~/projects`). |
 | `auth` | The Claude daemon's sign-in state and any sign-in in progress, as in [`auth status`](#auth) (without `account`). Read from files, so it is cheap to poll. |
+| `updates` | Auto-update ([README](../README.md#auto-update)). `enabled` is false when keeper-update isn't installed or is switched off. `claude.installed` / `codex.installed` are read now; `claude.daemon`, `codex.latest` and `pending` come from keeper-update's last run (`lastRun`, ms). `pending` lists sessions still on an older version: `action` `"restart"` (due at the next run) or `"skip"` with the `reason`. `kind`: `claude-bg`, `claude-tmux`, `codex-tmux`, `codex-app-server`. |
 | `id` | Short id when there is one, else the session id. Use it for the other verbs. |
 | `shortId` | Background sessions only; `null` for interactive ones. |
 | `kind` | As reported by `claude agents --json`: `"background"` or an interactive kind. |
@@ -85,6 +97,8 @@ claude-mgr status
 | `pinned` | In `~/.claude/jobs/pins.json`. Only background sessions can be pinned. |
 | `tmux` | `"session:@window.%pane"`-style location for sessions running in tmux, else `null`. |
 | `remoteControlUrl` | Opens the session in Claude's web/mobile Remote Control, when it is connected. |
+| `runningVersion` | The Claude version the session's process runs (native installs), else `null`. |
+| `updatePending` | `runningVersion` is older than the installed version: keeper-update restarts it once it is idle. |
 
 Sorted: running first, background before interactive, newest first. `status`,
 `turnState` and `kind` values come straight from Claude Code; show them, don't

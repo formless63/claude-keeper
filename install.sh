@@ -32,7 +32,8 @@ STATE="$HOME/.local/state/claude-keeper"
 PLUGINS="$HOME/.tmux/plugins"
 TMUX_CONF="$HOME/.tmux.conf"
 SOURCE_LINE='source-file ~/.config/tmux/keeper.conf'
-UNIT_FILES=(tmux-server.service tmux-keeper-save.service tmux-keeper-save.timer tmux-keeper-bg.service)
+UNIT_FILES=(tmux-server.service tmux-keeper-save.service tmux-keeper-save.timer tmux-keeper-bg.service
+            keeper-update.service keeper-update.timer)
 
 warnings=() changed=() units_changed=0 conf_changed=0
 say()  { printf '%s\n' "$*"; }
@@ -91,7 +92,7 @@ for p in tpm tmux-resurrect tmux-continuum; do
 done
 
 # --- scripts, tmux config, units -------------------------------------------
-for f in tmux-keeper claude-mgr claude-keeper; do place "$SRC/bin/$f" "$BIN/$f" 755 || true; done
+for f in tmux-keeper claude-mgr claude-keeper keeper-update; do place "$SRC/bin/$f" "$BIN/$f" 755 || true; done
 place "$SRC/tmux/keeper.conf" "$CFG/tmux/keeper.conf" 644 && conf_changed=1
 for u in "${UNIT_FILES[@]}"; do place "$SRC/systemd/$u" "$UNITS/$u" 644 && units_changed=1; done
 place "$SRC/systemd/tmux-spawn-scope.conf" "$UNITS/tmux-spawn-.scope.d/50-tmux-keeper.conf" 644 && units_changed=1
@@ -117,10 +118,10 @@ fi
 # --- systemd ---------------------------------------------------------------
 if [ "$units_changed" = 1 ]; then act sysd daemon-reload; fi
 if [ "$DRY" = 1 ]; then
-  say "  would enable: tmux-server.service tmux-keeper-bg.service tmux-keeper-save.timer"
+  say "  would enable: tmux-server.service tmux-keeper-bg.service tmux-keeper-save.timer keeper-update.timer"
 else
-  sysd enable --quiet tmux-server.service tmux-keeper-bg.service tmux-keeper-save.timer
-  sysd start tmux-keeper-save.timer
+  sysd enable --quiet tmux-server.service tmux-keeper-bg.service tmux-keeper-save.timer keeper-update.timer
+  sysd start tmux-keeper-save.timer keeper-update.timer
 fi
 
 server_up=0

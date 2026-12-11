@@ -1,0 +1,11 @@
+[Unit]
+Description=keeper-update: hourly Claude Code / Codex update and idle-session restart
+
+[Timer]
+OnBootSec=20min
+OnUnitActiveSec=1h
+RandomizedDelaySec=15min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

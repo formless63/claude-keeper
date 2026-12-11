@@ -59,7 +59,7 @@ cmd_status() {
   fi
   printf 'linger:   %s\n' "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || echo ?)"
   local u
-  for u in tmux-server.service tmux-keeper-save.timer tmux-keeper-bg.service; do
+  for u in tmux-server.service tmux-keeper-save.timer tmux-keeper-bg.service keeper-update.timer; do
     printf '%-26s %s, %s\n' "$u" "$(systemctl --user is-enabled "$u" 2>/dev/null || true)" \
       "$(systemctl --user is-active "$u" 2>/dev/null || true)"
   done
@@ -85,6 +85,8 @@ print("saved:    %d Claude pane(s), %d background session(s)" % (
 PY
   [ -e "$HOME/.config/tmux-keeper/no-autopin" ] && echo "auto-pin: off (~/.config/tmux-keeper/no-autopin)" || echo "auto-pin: on"
   printf 'dashboard keys: %s\n' "$(grep -cF "$FORCED" "$AUTH" 2>/dev/null || echo 0)"
+  [ -x "$HOME/.local/bin/keeper-update" ] && "$HOME/.local/bin/keeper-update" status
+  return 0
 }
 
 cmd_update() {
@@ -145,10 +147,10 @@ cmd_remove_key() {
 
 cmd_uninstall() {
   local purge=0; [ "${1:-}" = --purge ] && purge=1
-  systemctl --user disable --now tmux-keeper-save.timer 2>/dev/null || true
+  systemctl --user disable --now tmux-keeper-save.timer keeper-update.timer 2>/dev/null || true
   # Disabling tmux-server.service doesn't stop it: your sessions keep running.
   systemctl --user disable tmux-server.service tmux-keeper-bg.service 2>/dev/null || true
-  rm -f "$UNITS"/{tmux-server.service,tmux-keeper-save.service,tmux-keeper-save.timer,tmux-keeper-bg.service}
+  rm -f "$UNITS"/{tmux-server.service,tmux-keeper-save.service,tmux-keeper-save.timer,tmux-keeper-bg.service,keeper-update.service,keeper-update.timer}
   rm -f "$UNITS/tmux-spawn-.scope.d/50-tmux-keeper.conf"
   rmdir "$UNITS/tmux-spawn-.scope.d" 2>/dev/null || true
   systemctl --user daemon-reload 2>/dev/null || true
@@ -158,7 +160,8 @@ cmd_uninstall() {
       "$HOME/.tmux.conf" > "$HOME/.tmux.conf.tmp.$$" || true
     mv "$HOME/.tmux.conf.tmp.$$" "$HOME/.tmux.conf"
   fi
-  rm -f "$HOME/.config/tmux/keeper.conf" "$HOME/.local/bin/tmux-keeper" "$HOME/.local/bin/claude-mgr"
+  rm -f "$HOME/.config/tmux/keeper.conf" "$HOME/.local/bin/tmux-keeper" "$HOME/.local/bin/claude-mgr" \
+    "$HOME/.local/bin/keeper-update"
   echo "Removed scripts, units and the ~/.tmux.conf line. Kept: ~/.tmux/plugins (TPM's), authorized keys"
   echo "(claude-keeper list-keys; they stop working now that claude-mgr is gone)."
   if [ "$purge" = 1 ]; then

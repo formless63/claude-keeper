@@ -39,6 +39,11 @@ MAX_PROMPT = 8000
 
 CONFIG = os.path.join(HOME, ".config/claude-mgr")
 KEEPER_INSTALLED = os.path.join(HOME, ".local/state/claude-keeper/installed.json")
+UPDATE_STATE = os.path.join(HOME, ".local/state/claude-keeper/update.json")
+KEEPER_CONF = os.path.join(HOME, ".config/tmux-keeper")
+CLAUDE_VERSIONS = os.path.join(HOME, ".local/share/claude/versions")
+CODEX_LINK = os.path.join(HOME, ".local/bin/codex")
+CODEX_RELEASES = os.path.join(HOME, ".codex/packages/standalone/releases")
 
 # `create` writes AGENTS.md from ~/.config/claude-mgr/new-project.md when it
 # exists, else this. Placeholders: {name} {date} {host} {path} {notes}.
@@ -145,8 +150,53 @@ def session_files():
     return found
 
 
+def vtuple(v):
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)", v or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def running_claude(pid):
+    """Version of the native-install binary a process runs, else None."""
+    try:
+        exe = os.path.realpath(f"/proc/{int(pid)}/exe")
+    except (OSError, TypeError, ValueError):
+        return None
+    return os.path.basename(exe) if os.path.dirname(exe) == os.path.realpath(CLAUDE_VERSIONS) else None
+
+
+def installed_claude():
+    link = os.path.join(HOME, ".local/bin/claude")
+    if not os.path.islink(link):
+        return None
+    real = os.path.realpath(link)
+    return os.path.basename(real) if os.path.dirname(real) == os.path.realpath(CLAUDE_VERSIONS) else None
+
+
+def installed_codex():
+    real = os.path.realpath(CODEX_LINK)
+    root = os.path.realpath(CODEX_RELEASES)
+    if not real.startswith(root + os.sep):
+        return None
+    m = re.match(r"^\d+\.\d+\.\d+(?:-(?:alpha|beta)(?:\.\d+){0,2})?", os.path.relpath(real, root))
+    return m.group(0) if m else None
+
+
+def updates_summary():
+    """Auto-update state: installed versions now, and what keeper-update's last run found."""
+    st = read_json(UPDATE_STATE, {}) or {}
+    return {"enabled": os.access(os.path.join(HOME, ".local/bin/keeper-update"), os.X_OK)
+                       and not os.path.exists(os.path.join(KEEPER_CONF, "no-auto-update")),
+            "dryRun": os.path.exists(os.path.join(KEEPER_CONF, "auto-update-dry-run")),
+            "lastRun": st.get("time"),
+            "claude": {"installed": installed_claude(), "daemon": (st.get("claudeDaemon") or {}).get("version")},
+            "codex": {"installed": installed_codex(), "latest": (st.get("codex") or {}).get("latest")},
+            "pending": [{k: c.get(k) for k in ("kind", "id", "name", "running", "installed", "action", "reason")}
+                        for c in st.get("candidates", []) if c.get("action") in ("restart", "skip")]}
+
+
 def collect():
     pins = set(read_json(PINS, []))
+    inst = vtuple(installed_claude())
     files = session_files()
     rows = []
     for a in agents():
@@ -169,7 +219,10 @@ def collect():
             "tmux": f.get("tmux"),
             "remoteControlUrl": f"https://claude.ai/code/{bridge}" if bridge else None,
             "claudeVersion": f.get("version"),
+            "runningVersion": running_claude(a.get("pid")) if a.get("pid") else None,
         })
+        rv = vtuple(rows[-1]["runningVersion"])
+        rows[-1]["updatePending"] = bool(rv and inst and rv < inst)
     rows.sort(key=lambda r: (not r["running"], r["kind"] != "background", -(r["startedAt"] or 0)))
     return rows
 
@@ -188,7 +241,7 @@ def cmd_status(_args):
     out({"ok": True, "host": os.uname().nodename, "user": pwd.getpwuid(os.getuid()).pw_name,
          "time": int(time.time() * 1000), "claudeVersion": v, "projectsDir": PROJECTS,
          "keeperVersion": read_json(KEEPER_INSTALLED, {}).get("version"),
-         "auth": auth_summary(), "sessions": collect()})
+         "auth": auth_summary(), "updates": updates_summary(), "sessions": collect()})
 
 
 def cmd_stop(args):
