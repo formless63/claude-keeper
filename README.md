@@ -20,10 +20,12 @@ control them.
   Codex Desktop uses. A session that is busy, or might be, is never touched.
   See [Auto-update](#auto-update).
 - **`claude-mgr`**: one JSON command (`status`, `stop`, `pin`, `unpin`,
-  `respawn`, `create`, `auth`) that a dashboard or phone app can call over SSH
-  with a key that can run nothing else. `auth` shows when the host's Claude
-  daemon is signed out and signs it in again with a code pasted into the
-  dashboard. See [docs/INTEGRATING.md](docs/INTEGRATING.md).
+  `respawn`, `remove`, `create`, `projects`, `start`, `auth`) that a dashboard or phone app can call
+  over SSH with a key that can run nothing else. `auth` shows the host's Claude
+  sign-in (account, when it ends, whether the daemon is signed out) and signs
+  it in again with a code pasted into the dashboard. `remove` clears a stopped
+  background session off the list (`claude rm`; the conversation is kept);
+  `start` begins a new session in an existing project folder. See [docs/INTEGRATING.md](docs/INTEGRATING.md).
 
 Per user, no root, no daemon of its own: a few systemd user units and two
 Python scripts.

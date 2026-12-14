@@ -16,13 +16,21 @@ check() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "
 cleanup() { tmux kill-server 2>/dev/null || true; rm -rf "$T"; }
 trap cleanup EXIT
 
-# A stub claude: no sessions. `auth login` prints a sign-in URL the way
+# A stub claude. `agents` prints ~/.stub-agents.json (default: no sessions).
+# `rm <id>` deletes ~/.claude/jobs/<id> like 2.1.337 does, unless the job dir
+# holds a file named `refuse`. `auth login` prints a sign-in URL the way
 # 2.1.337 does (hyperlink and colour escapes) and reads one code: good-code*
-# signs in, anything else is refused.
+# signs in, anything else is refused. Every `auth status` is counted.
 cat > "$HOME/.local/bin/claude" <<'EOF'
 #!/bin/sh
 case "$1 $2" in
+  "rm "*)
+    if [ -e "$HOME/.claude/jobs/$2/refuse" ]; then
+      echo "couldn't remove $2 - its worktree has unpushed commits"; exit 1
+    fi
+    rm -rf "$HOME/.claude/jobs/$2"; echo "removed $2" ;;
   "auth status")
+    echo x >> "$HOME/.stub-auth-status-calls"
     if [ -e "$HOME/.claude/.stub-creds" ]; then
       echo '{"loggedIn": true, "authMethod": "claude.ai", "email": "a@example.com", "accessToken": "nope"}'
     else
@@ -37,8 +45,12 @@ case "$1 $2" in
       good-code*) mkdir -p "$HOME/.claude"; touch "$HOME/.claude/.stub-creds"; printf 'Login successful.\r\n'; exit 0 ;;
       *) printf "Couldn't log in: That code wasn't accepted.\r\n"; exit 1 ;;
     esac ;;
-  agents*) echo '[]' ;;
+  agents*) cat "$HOME/.stub-agents.json" 2>/dev/null || echo '[]' ;;
   --version*) echo '0.0.0 (stub)' ;;
+  "--bg --name")
+    { printf 'cwd=%s\n' "$PWD"; for a in "$@"; do printf 'arg=[%s]\n' "$a"; done; } > "$HOME/.stub-bg.log"
+    echo '[{"id": "7e7e7e7e", "kind": "background", "sessionId": "7e7e7e7e-0000-4000-8000-000000000000", "pid": 1, "status": "idle", "startedAt": 9}]' > "$HOME/.stub-agents.json"
+    echo "Started in the background: 7e7e7e7e" ;;
   *) exit 1 ;;
 esac
 EOF
@@ -126,6 +138,94 @@ h4=$(CLAUDE_MGR_AUTH_TIMEOUT=2 claude-mgr auth start | j 'd["handle"]')
 sleep 4
 check "auth start: times out" sh -c "test \"\$(claude-mgr auth status | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"signIn\"])')\" = None && test ! -e '$A/$h4.sock'"
 check "auth: no helper or login left running" sh -c "! pgrep -f '$HOME/.local/bin/[c]laude' >/dev/null"
+
+# status: the cached account, credentials mtime, next renewal
+calls() { wc -l < "$HOME/.stub-auth-status-calls"; }
+rm -f "$HOME/.local/state/claude-keeper/account.json"
+printf '[2026-12-06T10:41:00.000Z] [supervisor] auth: scheduling proactive refresh in 3600s\n' >> "$HOME/.claude/daemon.log"
+touch -d '2026-12-06 10:40:00' "$HOME/.claude/.credentials.json"
+s1=$(claude-mgr status); n1=$(calls)
+check "status: account from auth status" is "(True, 'a@example.com')" j 'd["auth"]["account"]["loggedIn"], d["auth"]["account"]["email"]' <<<"$s1"
+check "status: next renewal from the daemon log" is True j 'd["auth"]["daemon"]["nextRefreshAt"] == 1796553660000 + 3600000' <<<"$s1"
+check "status: credentials mtime" is True j 'd["auth"]["credentialsUpdatedAt"] == int(__import__("os").stat(__import__("os").path.expanduser("~/.claude/.credentials.json")).st_mtime * 1000)' <<<"$s1"
+check "status: account cache is private" is 600 stat -c %a "$HOME/.local/state/claude-keeper/account.json"
+claude-mgr status >/dev/null
+check "status: account cached between polls" is "$n1" calls
+sleep 0.05; touch "$HOME/.claude/.credentials.json"
+claude-mgr status >/dev/null
+check "status: a changed login is read again" test "$(calls)" -gt "$n1"
+
+# remove: stopped background sessions only, via `claude rm`, job dir archived
+J="$HOME/.claude/jobs"; mkdir -p "$J/1a2b3c4d/tmp" "$J/5e6f7a8b" "$J/9c9c9c9c" "$HOME/.claude/projects/p"
+echo '{"name":"old"}' > "$J/1a2b3c4d/state.json"; chmod 600 "$J/1a2b3c4d/state.json"; touch "$J/1a2b3c4d/tmp/x"
+echo '{}' > "$J/9c9c9c9c/state.json"; touch "$J/9c9c9c9c/refuse"
+echo t > "$HOME/.claude/projects/p/11111111-2222-3333-4444-555555555555.jsonl"
+echo '["1a2b3c4d", "5e6f7a8b", "9c9c9c9c"]' > "$J/pins.json"
+mkdir -p "$HOME/.local/state/tmux-keeper"
+echo '{"saved": "x", "sessions": [{"id": "1a2b3c4d"}, {"id": "5e6f7a8b"}]}' > "$HOME/.local/state/tmux-keeper/bg.json"
+cat > "$HOME/.stub-agents.json" <<'JSON'
+[{"id": "1a2b3c4d", "kind": "background", "sessionId": "11111111-2222-3333-4444-555555555555", "state": "done", "startedAt": 1},
+ {"id": "5e6f7a8b", "kind": "background", "sessionId": "5e6f7a8b-2222-3333-4444-555555555555", "pid": 1, "status": "idle", "startedAt": 2},
+ {"id": "9c9c9c9c", "kind": "background", "sessionId": "9c9c9c9c-2222-3333-4444-555555555555", "state": "stopped", "startedAt": 3},
+ {"kind": "interactive", "sessionId": "aaaaaaaa-2222-3333-4444-555555555555", "pid": 1, "startedAt": 4}]
+JSON
+check "remove: running session refused" sh -c 'claude-mgr remove 5e6f7a8b | grep -q "running"'
+check "remove: interactive session refused" sh -c 'claude-mgr remove aaaaaaaa-2222-3333-4444-555555555555 | grep -q "only background"'
+check "remove: forced bad id rejected" sh -c 'SSH_ORIGINAL_COMMAND="remove ../x" claude-mgr | grep -q "bad session id"'
+mkdir -p "$HOME/.claude/daemon"
+echo "{\"workers\": {\"1a2b3c4d\": {\"pid\": $$}}}" > "$HOME/.claude/daemon/roster.json"
+check "remove: live daemon worker refused" sh -c 'claude-mgr remove 1a2b3c4d | grep -q "live worker"'
+echo '{"workers": {"1a2b3c4d": {"pid": 999999999}}}' > "$HOME/.claude/daemon/roster.json"
+if r9=$(claude-mgr remove 9c9c9c9c); then bad "remove: claude rm refusal exits 1"; else ok "remove: claude rm refusal exits 1"; fi
+check "remove: claude's reason passed on" grep -q "unpushed commits" <<<"$r9"
+check "remove: a refused one keeps its pin, no archive" sh -c "grep -q 9c9c9c9c '$J/pins.json' && ! ls '$HOME/.claude/jobs-archive' | grep -q 9c9c9c9c"
+r1=$(SSH_ORIGINAL_COMMAND="remove 1a2b3c4d" claude-mgr)
+check "remove (forced): ok" is "(True, '1a2b3c4d', 'removed 1a2b3c4d')" j 'd["ok"], d["id"], d["result"]' <<<"$r1"
+arch=$(j 'd["archive"]' <<<"$r1")
+check "remove: job dir gone" test ! -e "$J/1a2b3c4d"
+check "remove: job dir archived beside it" sh -c "test -f '$arch/state.json' && test -f '$arch/tmp/x' && test \"\$(dirname '$arch')\" = '$HOME/.claude/jobs-archive'"
+check "remove: archive keeps modes" is 600 stat -c %a "$arch/state.json"
+check "remove: archive dir is private" is 700 stat -c %a "$HOME/.claude/jobs-archive"
+check "remove: unpinned" is "['5e6f7a8b', '9c9c9c9c']" j 'd' < "$J/pins.json"
+check "remove: off tmux-keeper's respawn list" is "['5e6f7a8b']" j '[x["id"] for x in d["sessions"]]' < "$HOME/.local/state/tmux-keeper/bg.json"
+check "remove: transcript untouched" grep -qx t "$HOME/.claude/projects/p/11111111-2222-3333-4444-555555555555.jsonl"
+rm -f "$HOME/.stub-agents.json"
+
+# projects + start: a session in an existing folder
+mkdir -p "$HOME/projects/alpha/.git" "$HOME/code/beta/.git" "$HOME/code/notgit" "$HOME/work/x" "$HOME/code/.hidden/.git"
+ln -s /etc "$HOME/code/etc-link"; ln -s "$HOME/code/beta" "$HOME/beta-link"
+cat > "$HOME/.stub-agents.json" <<JSON
+[{"id": "1a1a1a1a", "kind": "background", "cwd": "$HOME/projects/alpha", "startedAt": 50, "pid": 1, "status": "idle"},
+ {"id": "2a2a2a2a", "kind": "background", "cwd": "$HOME/projects/alpha", "startedAt": 40, "state": "done"},
+ {"kind": "interactive", "cwd": "$HOME/work/x", "startedAt": 30, "pid": 1},
+ {"kind": "interactive", "cwd": "/etc", "startedAt": 60, "pid": 1},
+ {"kind": "interactive", "cwd": "$HOME", "startedAt": 70, "pid": 1}]
+JSON
+pj=$(SSH_ORIGINAL_COMMAND="projects" claude-mgr)
+check "projects: sessions' folders first, newest first" is "['alpha', 'x', 'beta']" j '[p["name"] for p in d["projects"]]' <<<"$pj"
+check "projects: count, last used, git" is "(2, 50, True)" j '(d["projects"][0]["sessionCount"], d["projects"][0]["lastUsed"], d["projects"][0]["git"])' <<<"$pj"
+check "projects: repo without sessions" is "(0, None)" j '(d["projects"][2]["sessionCount"], d["projects"][2]["lastUsed"])' <<<"$pj"
+rm -f "$HOME/.stub-agents.json"
+[ -e "$HOME/.claude.json" ] || echo '{}' > "$HOME/.claude.json"
+st() { echo "$1" | claude-mgr start; }
+s1=$(st "{\"path\": \"$HOME/beta-link\"}")
+check "start: ok, named after the folder, pinned" is "(True, '7e7e7e7e', 'beta', True, '$HOME/code/beta')" j '(d["ok"], d["id"], d["name"], d["pinned"], d["path"])' <<<"$s1"
+check "start: runs in the resolved folder" grep -qx "cwd=$HOME/code/beta" "$HOME/.stub-bg.log"
+check "start: no prompt means no first message" is 3 grep -c '^arg=' "$HOME/.stub-bg.log"
+check "start: folder trusted" is True j 'd["projects"]["'"$HOME"'/code/beta"]["hasTrustDialogAccepted"]' < "$HOME/.claude.json"
+check "start: no AGENTS.md or git init" sh -c "test ! -e '$HOME/code/beta/AGENTS.md' && test ! -e '$HOME/code/beta/CLAUDE.md'"
+check "start: pinned" grep -q 7e7e7e7e "$HOME/.claude/jobs/pins.json"
+s2=$(echo "{\"path\": \"$HOME/work/x\", \"name\": \"fix it\", \"prompt\": \"-v look\", \"pin\": false}" | SSH_ORIGINAL_COMMAND="start" claude-mgr)
+check "start (forced): name, prompt, unpinned" is "('fix it', False)" j '(d["name"], d["pinned"])' <<<"$s2"
+check "start: a prompt starting with - is not an option" grep -qx 'arg=\[ -v look\]' "$HOME/.stub-bg.log"
+for bad in "$HOME" /etc "$HOME/.claude" "$HOME/nope" "relative/x" "$HOME/code/etc-link"; do
+  check "start: refuses $bad" sh -c "echo '{\"path\": \"$bad\"}' | claude-mgr start | grep -q '\"ok\": false'"
+done
+check "start: bad name refused" sh -c "echo '{\"path\": \"$HOME/work/x\", \"name\": \"x;id\"}' | claude-mgr start | grep -q 'name:'"
+c1=$(echo '{"folder": "newidea", "notes": "an idea"}' | claude-mgr create)
+check "create: new folder, AGENTS.md, first prompt, pinned" sh -c "test -f '$HOME/projects/newidea/AGENTS.md' && grep -q 'arg=\[Read AGENTS.md' '$HOME/.stub-bg.log'"
+check "create: result" is "('newidea', True)" j '(d["name"], d["pinned"])' <<<"$c1"
+rm -f "$HOME/.stub-agents.json"
 
 # Dashboard keys
 K='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGBV1h1j9pQ9oZ8d1cOq0Yt6m0yJ2n5X7hYv0sZr1aB7 test-dash@box'

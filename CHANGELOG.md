@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.3.1 (2026-12-14)
+
+Adds the 1.2.0 work (built 2026-12-07 alongside 1.3.0 and not released
+before; there is no separate 1.2.0 release):
+
+- claude-mgr `remove <id>`: takes a stopped background session off the list
+  with Claude Code's own `claude rm` (the conversation stays resumable). The
+  job dir is copied to `~/.claude/jobs-archive/<id>-<timestamp>` first, and the
+  id is dropped from `pins.json` and tmux-keeper's `bg.json`. Refuses running
+  and interactive sessions and a live daemon worker, and passes on
+  `claude rm`'s own refusals (never uses its discard/force options).
+- claude-mgr `projects` (existing folders: where sessions ran, plus git repos
+  under the projects dir and `~/code`) and `start` (a new background session in
+  an existing folder under `$HOME`, optional first message, pinned by default;
+  trusts that one folder if needed, writes nothing into it).
+- `create`/`start`: a prompt starting with `-` is no longer read as an option;
+  trusting a folder writes through a symlinked `~/.claude.json`.
+- `status` and `auth status`: `auth.account` (the last `claude auth status`,
+  cached for 10 minutes in `status` unless the stored login changed, with
+  `checkedAt`), `auth.credentialsUpdatedAt` (mtime of the stored login: the
+  last renewal or sign-in), `auth.daemon.nextRefreshAt` (the daemon's next
+  planned token renewal). Docs: `loginExpiresAt` is when the sign-in itself
+  ends (Claude: between 3 days before it and it), not the access token.
+- claude-mgr `status` carries both `auth.account` (1.2.0) and `updates`
+  (1.3.0).
+
 ## 1.3.0 (2026-12-11)
 
 - keeper-update + `keeper-update.timer` (hourly): `claude update` and
