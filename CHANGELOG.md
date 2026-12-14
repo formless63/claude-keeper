@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.4.1 (2026-12-14)
+
+- `repo-scan repos` no longer reports leftovers as failures. Broken work tree
+  stubs (an empty or malformed `.git` file, a linked work tree whose git
+  directory is gone), unreadable directories, and failures inside cache or
+  agent-tool directories go to a new `skipped` list (`path`, `reason`,
+  `error`) and are left out of `repos` and `errors`. `errors` keeps real
+  failures: a timeout, a git error in a repository someone keeps. Additive:
+  readers that ignore `skipped` still work.
+- git now runs with `GIT_NO_LAZY_FETCH=1`: reading a partial clone never
+  fetches missing blobs (the scanner makes no network calls), so read-only
+  partial clones scan normally instead of failing `git status`.
+
 ## 1.4.0 (2026-12-14)
 
 - `repo-scan`, a read-only inventory as JSON, one Python 3.8+ file with no

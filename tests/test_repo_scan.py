@@ -241,6 +241,59 @@ class Repos(Home):
         self.assertIsNone(d["repos"][0]["agentsMd"])
 
 
+class Skipped(Home):
+    """Leftovers nobody keeps on purpose are listed in `skipped`, not `errors`."""
+
+    def stub(self, rel, text):
+        d = os.path.join(self.home, rel)
+        os.makedirs(d)
+        with open(os.path.join(d, ".git"), "w") as f:
+            f.write(text)
+        return d
+
+    def test_broken_stubs_are_skipped(self):
+        self.repo("code/real")
+        empty = self.stub("code/tool/.cache/uv/sdists-v1", "")
+        gone = self.stub("code/app/.claude/worktrees/agent-1", "gitdir: %s/nowhere/.git/worktrees/x\n" % self.tmp)
+        plain = self.stub("code/plain-stub", "not a gitfile\n")
+        d = self.scan("repos", {"roots": ["~/code"]})
+        self.assertEqual([r["path"] for r in d["repos"]], [os.path.join(self.home, "code/real")])
+        self.assertEqual(d["errors"], [])
+        got = {s["path"]: s["reason"] for s in d["skipped"]}
+        self.assertEqual(sorted(got), sorted([empty, gone, plain]))
+        self.assertEqual(got[empty], "invalid .git file")
+        self.assertEqual(got[gone], "work tree whose git directory is gone")
+        self.assertTrue(all(s["error"] for s in d["skipped"]))
+        self.assertFalse(d["truncated"])
+
+    def test_unreadable_directory(self):
+        p = self.repo("code/locked")
+        os.chmod(p, 0o000)
+        try:
+            self.assertEqual(rs.skip_reason({"error": "git status failed"}, p), "unreadable directory")
+            d = self.scan("repos", {"roots": ["~/code"]})     # discovery cannot enter it: no entry, no error
+        finally:
+            os.chmod(p, 0o755)
+        self.assertEqual((d["repos"], d["errors"]), ([], []))
+
+    def test_real_failures_stay_errors(self):
+        self.repo("code/real")
+        broken = os.path.join(self.home, "code/corrupt")
+        os.makedirs(os.path.join(broken, ".git"))      # a .git directory that is not a repository
+        d = self.scan("repos", {"roots": ["~/code"]})
+        self.assertEqual([e["path"] for e in d["errors"]], [broken])
+        self.assertEqual(d["skipped"], [])
+        self.assertIn(broken, [r["path"] for r in d["repos"]])
+
+    def test_skipped_empty_by_default(self):
+        self.repo("code/real")
+        d = self.scan("repos", {"roots": ["~/code"]})
+        self.assertEqual((d["skipped"], d["errors"]), ([], []))
+
+    def test_git_never_fetches_lazily(self):
+        self.assertEqual(rs.git_env()["GIT_NO_LAZY_FETCH"], "1")
+
+
 class Sizes(Home):
     def test_sizes(self):
         app = self.repo("code/app", {"big": "x" * 100000})

@@ -392,7 +392,7 @@ claude-mgr key reaches them. `claude-mgr git` and `claude-mgr codex-start`
 ### version
 
 ```json
-{"ok": true, "scanner": "repo-scan", "version": "1.4.0", "host": "devbox", "user": "alice",
+{"ok": true, "scanner": "repo-scan", "version": "1.4.1", "host": "devbox", "user": "alice",
  "home": "/home/alice", "time": 1797000000000, "python": "3.12", "git": "2.43.0",
  "docker": true, "claude": true, "codex": true}
 ```
@@ -446,7 +446,9 @@ and are listed in `unscanned`.
                   "prunable": false, "locked": false, "mergedIntoDefault": true}],
    "agentsMd": {"bytes": 9100, "lines": 180, "datedLines": 2, "beadsCommands": false},
    "claudeMd": true, "beadsDir": false, "error": null}],
- "errors": [{"path": "/home/alice/code/big", "error": "git status timed out"}]}
+ "errors": [{"path": "/home/alice/code/big", "error": "git status timed out"}],
+ "skipped": [{"path": "/home/alice/code/app/.claude/worktrees/old", "reason": "work tree whose git directory is gone",
+              "error": "not a git repository"}]}
 ```
 
 | Field | Meaning |
@@ -466,6 +468,20 @@ and are listed in `unscanned`.
 | `worktrees` | Main copies only: their linked work trees; `mergedIntoDefault` is whether the work tree's commit is in the default branch. |
 | `agentsMd` | `AGENTS.md` at the top level: size, lines, lines with a `20YY-MM-DD` date, and whether it mentions `bd ready|create|show|close|update|list`. `null` when absent or a symlink out of the repository. |
 | `error` | Why this repository's entry is partial (a git timeout, not a work tree), else `null`. Also listed in the top-level `errors`. |
+
+`errors` lists repositories the scan could not read for real (a git timeout
+or failure in a repository someone keeps). `skipped` (added in 1.4.1, at
+most 1000 entries, `[]` when none) lists leftovers that are not worth a
+failure; each is dropped from `repos` and `errors`: `path`, `reason` and
+`error` (what the entry would have said). Reasons: `invalid .git file` (empty
+or malformed), `work tree whose git directory is gone`, `unreadable
+directory`, `failed inside a cache or tooling directory` (a path below
+`.cache`, `cache`, `.npm`, `.gradle`, `.tox`, `__pycache__`, or an agent
+tool's `.claude/worktrees` or `.codex/worktrees`) and `partial clone: status
+needs the network`. Git runs with `GIT_NO_LAZY_FETCH=1`, so a partial clone
+(missing blobs) is read without fetching and usually scans normally. A
+reader should treat `skipped` as informational: it is not a reason to mark a
+scan partial.
 
 Roughly 60 ms per repository; a few hundred kilobytes for 50 repositories.
 

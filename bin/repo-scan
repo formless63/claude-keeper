@@ -29,7 +29,7 @@ only, so the file can be copied to a server on its own.
 """
 import base64, glob, json, os, pwd, re, shlex, sqlite3, subprocess, sys, time
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 MAX_STDIN = 64 * 1024
 GIT_TIMEOUT = 10
 TEXT_CAPS = {"subject": 200, "prompt": 1000, "summary": 300, "error": 300, "title": 300}
@@ -142,7 +142,7 @@ def git_env():
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("GIT_") and k != "SSH_ORIGINAL_COMMAND"}
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/bin/false",
-               SSH_ASKPASS="/bin/false", LC_ALL="C", GIT_PAGER="cat", PAGER="cat",
+               SSH_ASKPASS="/bin/false", GIT_NO_LAZY_FETCH="1", LC_ALL="C", GIT_PAGER="cat", PAGER="cat",
                GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10")
     return env
 
@@ -343,6 +343,60 @@ def discover(root, excludes, max_depth, deadline, limit):
         for s in sorted(subs, reverse=True):
             stack.append((s, depth + 1))
     return found, True
+
+
+CACHE_DIRS = {".cache", "cache", ".npm", ".gradle", ".tox", "__pycache__"}
+TOOL_PAIRS = {(".claude", "worktrees"), (".codex", "worktrees")}
+
+
+def in_tooling_dir(path):
+    """Whether path sits inside a cache directory or an agent-tool worktree
+    directory (somewhere nobody keeps a repository on purpose)."""
+    parts = path.split("/")
+    return any(p in CACHE_DIRS for p in parts[:-1]) or \
+        any((a, b) in TOOL_PAIRS for a, b in zip(parts, parts[1:]))
+
+
+def broken_stub(path):
+    """Why path/.git is a leftover rather than a repository (an empty or
+    malformed .git file, or a linked work tree whose git directory is gone),
+    else None. A .git directory is never a stub."""
+    g = os.path.join(path, ".git")
+    if os.path.isdir(g):
+        return None
+    try:
+        with open(g, "rb") as f:
+            text = f.read(4096).decode("utf-8", "replace")
+    except OSError:
+        return None
+    m = re.match(r"^gitdir:\s*(.+?)\s*$", text.strip())
+    if not m:
+        return "invalid .git file"
+    target = m.group(1)
+    if not os.path.isabs(target):
+        target = os.path.join(path, target)
+    if not os.path.isdir(target):
+        return "work tree whose git directory is gone"
+    return None
+
+
+def skip_reason(e, path):
+    """Why a failed entry is not worth reporting as a failure, else None: a
+    broken stub, an unreadable directory, a partial clone git cannot read
+    without the network, anything that failed inside a cache or agent-tool
+    directory. A real failure (a git error in a repository the user keeps,
+    a timeout) returns None."""
+    stub = broken_stub(path)
+    if stub:
+        return stub
+    if not os.access(path, os.R_OK | os.X_OK):
+        return "unreadable directory"
+    if in_tooling_dir(path):
+        return "failed inside a cache or tooling directory"
+    if e["error"] == "git status failed" and \
+            git(path, "config", "--get-regexp", r"^remote\..*\.promisor$", ok_codes=(0, 1)):
+        return "partial clone: status needs the network"
+    return None
 
 
 def mtime_ms(path):
@@ -618,13 +672,18 @@ def cmd_repos(req):
                 todo.append((p, real, r))
         if len(seen) >= max_repos:
             r["complete"] = False
-    repos, errors, truncated = [], [], False
+    repos, errors, skipped, truncated = [], [], [], False
     for p, root, r in todo:
         if time.time() > deadline:
             truncated = True
             r["complete"] = False
             continue
         e = scan_repo(p, root)
+        why = skip_reason(e, p) if e["error"] else None
+        if why:
+            if len(skipped) < 1000:
+                skipped.append({"path": p, "reason": why, "error": e["error"]})
+            continue
         repos.append(e)
         if e["error"]:
             errors.append({"path": p, "error": e["error"]})
@@ -632,7 +691,7 @@ def cmd_repos(req):
     out({"ok": True, "host": os.uname().nodename, "user": login_user(), "home": home(), "time": now_ms(),
          "elapsedMs": int((time.time() - started) * 1000), "truncated": truncated,
          "unscanned": [r["root"] for r in out_roots if r["exists"] and not r["complete"]],
-         "roots": out_roots, "repos": repos, "errors": errors})
+         "roots": out_roots, "repos": repos, "errors": errors, "skipped": skipped})
 
 
 def int_arg(req, key, default, lo, hi):
