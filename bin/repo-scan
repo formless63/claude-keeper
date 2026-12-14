@@ -1,0 +1,1335 @@
+#!/usr/bin/env python3
+"""repo-scan: a read-only inventory of the git repositories, Docker
+containers and coding-agent sessions on this host, as JSON.
+
+  repo-scan version          scanner, host, user and tool versions
+  repo-scan repos            JSON on stdin: {"roots", "excludes"?, "maxDepth"?,
+                             "budgetSec"?, "maxRepos"?} -> every repository
+                             under the roots, its remotes and sync state
+  repo-scan sizes            JSON on stdin: {"paths", "budgetSec"?,
+                             "perPathSec"?} -> du of each path
+  repo-scan docker           containers (allow-listed labels, mounts) and
+                             volume sizes
+  repo-scan sessions         JSON on stdin: {"since"?, "cursor"?, "limit"?,
+                             "tools"?} -> Claude Code and Codex session
+                             metadata, paged
+  repo-scan sessions-index   every session id this host still has
+
+Nothing here writes: every git command runs with GIT_OPTIONAL_LOCKS=0 (so
+`git status` does not rewrite the index) and no network access. It never
+reads .env files, compose files, working-tree contents (AGENTS.md aside:
+counts only), container environments or command lines. Credentials in remote
+URLs are removed before output. Every path is resolved and must sit under the
+home directory, /srv or /opt.
+
+Forced-command mode: when SSH_ORIGINAL_COMMAND is set, the verb comes from it
+(parsed with shlex, allow-listed), never from a shell. Output is always one
+JSON object; exit 0 ok, 1 failed, 2 bad usage. Python 3.8+, standard library
+only, so the file can be copied to a server on its own.
+"""
+import base64, glob, json, os, pwd, re, shlex, sqlite3, subprocess, sys, time
+
+VERSION = "1.4.0"
+MAX_STDIN = 64 * 1024
+GIT_TIMEOUT = 10
+TEXT_CAPS = {"subject": 200, "prompt": 1000, "summary": 300, "error": 300, "title": 300}
+DEFAULT_ROOTS = ["~/code", "~/projects", "~/work", "~/stacks"]
+DEFAULT_EXCLUDES = ["**/node_modules/**", "**/.next/**", "**/vendor/**", "**/.venv/**",
+                    "**/target/**", "**/dist/**", "**/build/**"]
+DATED = re.compile(r"\b20\d\d-[01]\d-[0-3]\d\b")
+BEADS = re.compile(r"\bbd (ready|create|show|close|update|list)\b")
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+LABEL_KEYS = ("com.docker.compose.project", "com.docker.compose.service",
+              "com.docker.compose.project.working_dir", "com.docker.compose.project.config_files",
+              "org.opencontainers.image.source", "org.opencontainers.image.revision",
+              "org.opencontainers.image.version", "org.opencontainers.image.created",
+              "org.opencontainers.image.title")
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def cap(s, kind):
+    if s is None:
+        return None
+    s = str(s)
+    n = TEXT_CAPS[kind]
+    return s if len(s) <= n else s[:n - 1] + "\u2026"
+
+
+def out(obj, code=0):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":"), sort_keys=True) + "\n")
+    sys.stdout.flush()
+    sys.exit(code)
+
+
+def fail(msg, code=1, **extra):
+    out({"ok": False, "error": msg, **extra}, code)
+
+
+class Usage(Exception):
+    pass
+
+
+# --- paths ------------------------------------------------------------------
+
+def home():
+    return os.path.realpath(os.path.expanduser("~"))
+
+
+def login_user():
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return str(os.getuid())
+
+
+def allowed_prefixes():
+    h = home()
+    pre = [os.path.realpath(p) for p in ("/srv", "/opt")]
+    if h != "/":
+        pre.insert(0, h)
+    return pre
+
+
+REFUSED = ("/proc", "/sys", "/dev", "/etc", "/boot", "/root")
+
+
+def inside(path, prefix):
+    return path == prefix or path.startswith(prefix.rstrip("/") + "/")
+
+
+def resolve(raw):
+    """(real path, None) when raw is allowed, else (None, reason).
+
+    raw is "~", "~/..." or absolute; no NUL, no ".." component. The resolved
+    path (symlinks followed) must equal or sit under the home directory, /srv
+    or /opt, and not be "/", a system directory or inside ~/.ssh."""
+    if not isinstance(raw, str) or not raw or len(raw) > 1024 or "\0" in raw:
+        return None, "not allowed"
+    if raw == "~" or raw.startswith("~/"):
+        raw = os.path.expanduser("~") + raw[1:]
+    if not raw.startswith("/") or ".." in raw.split("/"):
+        return None, "not allowed"
+    real = os.path.realpath(raw)
+    h = home()
+    if real == "/":
+        return None, "not allowed"
+    for r in REFUSED:
+        if inside(real, r) and not (r == "/root" and inside(real, h) and h != "/"):
+            return None, "not allowed"
+    if inside(real, os.path.join(h, ".ssh")):
+        return None, "not allowed"
+    if not any(inside(real, p) for p in allowed_prefixes()):
+        return None, "not allowed"
+    return real, None
+
+
+def display_root(raw):
+    return raw if isinstance(raw, str) else str(raw)
+
+
+# --- git --------------------------------------------------------------------
+
+class GitTimeout(Exception):
+    def __init__(self, what):
+        Exception.__init__(self, what)
+        self.what = what
+
+
+def git_env():
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GIT_") and k != "SSH_ORIGINAL_COMMAND"}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/bin/false",
+               SSH_ASKPASS="/bin/false", LC_ALL="C", GIT_PAGER="cat", PAGER="cat",
+               GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10")
+    return env
+
+
+GIT_BASE = ["git", "-c", "safe.directory=*", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"]
+
+
+def git(cwd, *args, timeout=GIT_TIMEOUT, ok_codes=(0,), raw=False):
+    """Run one git command; returns stdout (str, or bytes when raw) or None
+    when the exit code is not in ok_codes. Raises GitTimeout."""
+    try:
+        p = subprocess.run(GIT_BASE + list(args), cwd=cwd, env=git_env(), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise GitTimeout("git %s timed out" % args[0])
+    except OSError:
+        return None
+    if p.returncode not in ok_codes:
+        return None
+    return p.stdout if raw else p.stdout.decode("utf-8", "replace")
+
+
+def git_rc(cwd, *args, timeout=GIT_TIMEOUT):
+    """The exit code of one git command (None when it could not run)."""
+    try:
+        return subprocess.run(GIT_BASE + list(args), cwd=cwd, env=git_env(), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        raise GitTimeout("git %s timed out" % args[0])
+    except OSError:
+        return None
+
+
+def git_version():
+    try:
+        v = subprocess.run(["git", "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=5).stdout.decode()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"(\d+\.\d+\.\d+)", v)
+    return m.group(1) if m else None
+
+
+# --- remote URLs -----------------------------------------------------------
+
+SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)(.*)$")
+SCP = re.compile(r"^(?:([^@/:]+)@)?([^/:]+):(?!//)(.*)$")
+_ssh_cache = {}
+
+
+def strip_credentials(url):
+    """The URL with userinfo removed: every userinfo for http(s), git and
+    other schemes, the password only for ssh:// (the user name is part of the
+    address). scp-style and local paths are returned as they are."""
+    if not isinstance(url, str):
+        return url
+    m = SCHEME.match(url)
+    if not m:
+        return url
+    scheme, auth, rest = m.groups()
+    if "@" not in auth:
+        return url
+    userinfo, hostport = auth.rsplit("@", 1)
+    if scheme.lower() in ("ssh", "git+ssh", "ssh+git") and ":" not in userinfo:
+        return url
+    if scheme.lower() in ("ssh", "git+ssh", "ssh+git"):
+        return "%s://%s@%s%s" % (scheme, userinfo.split(":", 1)[0], hostport, rest)
+    return "%s://%s%s" % (scheme, hostport, rest)
+
+
+def ssh_resolve(alias):
+    """(HostName, Port) for an ssh host or alias from `ssh -G` (reads the ssh
+    config, makes no connection)."""
+    if alias in _ssh_cache:
+        return _ssh_cache[alias]
+    res = (alias, None)
+    if re.match(r"^[A-Za-z0-9._-]{1,253}$", alias) and not alias.startswith("-"):
+        try:
+            p = subprocess.run(["ssh", "-G", alias], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=5)
+            host, port = alias, None
+            for line in p.stdout.decode("utf-8", "replace").splitlines():
+                k, _, v = line.partition(" ")
+                if k == "hostname" and v:
+                    host = v.strip()
+                elif k == "port" and v.strip().isdigit():
+                    port = int(v.strip())
+            res = (host, port if port and port != 22 else None)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    _ssh_cache[alias] = res
+    return res
+
+
+def parse_remote(url):
+    """{"resolvedHost", "port", "path", "local"} for a remote URL."""
+    info = {"resolvedHost": None, "port": None, "path": None, "local": False}
+    if not isinstance(url, str) or not url:
+        return info
+    m = SCHEME.match(url)
+    if m:
+        scheme, auth, rest = m.groups()
+        scheme = scheme.lower()
+        hostport = auth.rsplit("@", 1)[-1]
+        if scheme == "file":
+            info.update(local=True, path=rest or None)
+            return info
+        host, port = hostport, None
+        pm = re.match(r"^\[?([^\]]*)\]?:(\d+)$", hostport)
+        if pm:
+            host, port = pm.group(1), int(pm.group(2))
+        if scheme in ("ssh", "git+ssh", "ssh+git"):
+            rh, rp = ssh_resolve(host)
+            info.update(resolvedHost=rh.lower(), port=port if port and port != 22 else rp)
+        else:
+            info.update(resolvedHost=host.lower(), port=port)
+        path = rest
+    elif url.startswith("/") or url.startswith(".") or (len(url) > 1 and url[1] == ":" and url[0].isalpha()):
+        info.update(local=True, path=url)
+        return info
+    else:
+        s = SCP.match(url)
+        if not s:
+            info.update(local=True, path=url)
+            return info
+        rh, rp = ssh_resolve(s.group(2))
+        info.update(resolvedHost=rh.lower(), port=rp)
+        path = s.group(3)
+    path = (path or "").split("?", 1)[0].split("#", 1)[0].strip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    info["path"] = path or None
+    return info
+
+
+def is_github(host):
+    return bool(host) and (host == "github.com" or host.endswith(".github.com"))
+
+
+# --- repos ------------------------------------------------------------------
+
+def glob_regex(pattern):
+    """A path glob as a regex: ** spans directories, * and ? do not."""
+    i, out_ = 0, ""
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out_ += "(?:.*/)?"
+            i += 3
+        elif pattern.startswith("/**", i) and i + 3 == len(pattern):
+            out_ += "(?:/.*)?"
+            i += 3
+        elif pattern.startswith("**", i):
+            out_ += ".*"
+            i += 2
+        elif pattern[i] == "*":
+            out_ += "[^/]*"
+            i += 1
+        elif pattern[i] == "?":
+            out_ += "[^/]"
+            i += 1
+        else:
+            out_ += re.escape(pattern[i])
+            i += 1
+    return re.compile("^" + out_ + "$")
+
+
+def discover(root, excludes, max_depth, deadline, limit):
+    """Repository top levels under root (root included), walking at most
+    max_depth levels, never following symlinks, never into .git. Returns
+    (paths, complete)."""
+    found = []
+    stack = [(root, 0)]
+    while stack:
+        if time.time() > deadline or len(found) >= limit:
+            return found, False
+        d, depth = stack.pop()
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        if any(e.name == ".git" for e in entries):
+            found.append(d)
+        if depth >= max_depth:
+            continue
+        subs = []
+        for e in entries:
+            if e.name == ".git":
+                continue
+            try:
+                if not e.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            rel = os.path.relpath(e.path, root)
+            if any(x.match(rel) for x in excludes):
+                continue
+            subs.append(e.path)
+        for s in sorted(subs, reverse=True):
+            stack.append((s, depth + 1))
+    return found, True
+
+
+def mtime_ms(path):
+    try:
+        return int(os.stat(path).st_mtime * 1000)
+    except OSError:
+        return None
+
+
+def parse_status(raw, top):
+    st = {"staged": 0, "modified": 0, "untracked": 0, "conflicted": 0,
+          "oldestDirtyMtime": None, "newestDirtyMtime": None, "operation": None}
+    upstream = None
+    ab = None
+    dirty = []
+    parts = raw.split(b"\0")
+    i = 0
+    while i < len(parts):
+        f = parts[i].decode("utf-8", "replace")
+        i += 1
+        if not f:
+            continue
+        if f.startswith("# branch.upstream "):
+            upstream = f[len("# branch.upstream "):]
+        elif f.startswith("# branch.ab "):
+            m = re.match(r"# branch\.ab \+(\d+) -(\d+)", f)
+            if m:
+                ab = (int(m.group(1)), int(m.group(2)))
+        elif f.startswith("1 ") or f.startswith("2 "):
+            xy = f[2:4]
+            if xy[0] != ".":
+                st["staged"] += 1
+            if xy[1] != ".":
+                st["modified"] += 1
+            dirty.append(f.split(" ", 8 if f[0] == "1" else 9)[-1])
+            if f[0] == "2":
+                i += 1   # the original path
+        elif f.startswith("u "):
+            st["conflicted"] += 1
+            dirty.append(f.split(" ", 10)[-1])
+        elif f.startswith("? "):
+            st["untracked"] += 1
+            dirty.append(f[2:])
+    times = []
+    for rel in dirty[:200]:
+        try:
+            times.append(int(os.lstat(os.path.join(top, rel)).st_mtime * 1000))
+        except OSError:
+            pass
+    if times:
+        st["oldestDirtyMtime"], st["newestDirtyMtime"] = min(times), max(times)
+    return st, upstream, ab
+
+
+def operation(git_dir):
+    for name, op in (("MERGE_HEAD", "merge"), ("rebase-merge", "rebase"), ("rebase-apply", "rebase"),
+                     ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"), ("BISECT_LOG", "bisect")):
+        if os.path.exists(os.path.join(git_dir, name)):
+            return op
+    return None
+
+
+def agents_md(top):
+    path = os.path.join(top, "AGENTS.md")
+    try:
+        real = os.path.realpath(path)
+        if not os.path.isfile(real) or not inside(real, top):
+            return None
+        size = os.path.getsize(real)
+        with open(real, "rb") as f:
+            text = f.read(256 * 1024).decode("utf-8", "replace")
+    except OSError:
+        return None
+    lines = text.splitlines()
+    return {"bytes": size, "lines": len(lines), "datedLines": sum(1 for l in lines if DATED.search(l)),
+            "beadsCommands": bool(BEADS.search(text))}
+
+
+def track(s):
+    s = (s or "").strip()
+    if s == "gone":
+        return None, None, True
+    a = re.search(r"ahead (\d+)", s)
+    b = re.search(r"behind (\d+)", s)
+    return int(a.group(1)) if a else 0, int(b.group(1)) if b else 0, False
+
+
+def scan_repo(path, root):
+    """One entry of `repos` for the repository whose top level is path."""
+    e = {"path": path, "root": root, "kind": None, "commonDir": None,
+         "head": {"branch": None, "sha": None, "detached": False}, "defaultBranch": None,
+         "lastCommit": None, "roots": [], "status": None, "upstream": None, "unpushedCommits": None,
+         "branches": [], "branchesTruncated": False, "remotes": [], "fetchedAt": None, "stashCount": 0,
+         "worktrees": [], "agentsMd": None, "claudeMd": os.path.isfile(os.path.join(path, "CLAUDE.md")),
+         "beadsDir": os.path.isdir(os.path.join(path, ".beads")), "error": None}
+    try:
+        _scan_repo(e, path)
+    except GitTimeout as t:
+        e["error"] = cap(t.what, "error")
+    except Exception as x:   # one broken repository never breaks the scan
+        e["error"] = cap("scan failed: %s" % x, "error")
+    return e
+
+
+def _scan_repo(e, path):
+    rp = git(path, "rev-parse", "--git-dir", "--git-common-dir", "--is-bare-repository", "--show-toplevel")
+    if rp is None:
+        e["error"] = "not a git repository"
+        return
+    lines = rp.splitlines()
+    if len(lines) < 4 or lines[2] == "true":
+        e["error"] = "not a work tree"
+        return
+    git_dir = os.path.realpath(os.path.join(path, lines[0]))
+    common = os.path.realpath(os.path.join(path, lines[1]))
+    top = os.path.realpath(lines[3])
+    if top != path:
+        e["error"] = "not the top level of a work tree"
+        return
+    e["kind"] = "main" if git_dir == common else "worktree"
+    e["commonDir"] = common
+    e["agentsMd"] = agents_md(path)
+
+    branch = (git(path, "symbolic-ref", "-q", "--short", "HEAD", ok_codes=(0, 1)) or "").strip() or None
+    sha = (git(path, "rev-parse", "-q", "--verify", "HEAD^{commit}", ok_codes=(0, 1)) or "").strip() or None
+    e["head"] = {"branch": branch, "sha": sha, "detached": branch is None and sha is not None}
+
+    if sha:
+        lc = git(path, "log", "-1", "--format=%H%x00%ct%x00%s", "HEAD")
+        if lc:
+            h, ct, subj = (lc.rstrip("\n").split("\0") + ["", "", ""])[:3]
+            e["lastCommit"] = {"sha": h, "at": int(ct) * 1000 if ct.isdigit() else None,
+                               "subject": cap(subj, "subject")}
+        r = git(path, "rev-list", "--max-parents=0", "HEAD")
+        e["roots"] = sorted((r or "").split())[:5]
+
+    raw = git(path, "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", raw=True)
+    if raw is None:
+        raise GitTimeout("git status failed")
+    st, upstream, ab = parse_status(raw, path)
+    st["operation"] = operation(git_dir)
+    e["status"] = st
+    if upstream:
+        e["upstream"] = {"ref": upstream, "ahead": ab[0] if ab else None, "behind": ab[1] if ab else None}
+
+    fmt = "%(refname:short)%00%(objectname)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(committerdate:unix)"
+    refs = git(path, "for-each-ref", "--count=201", "--format=" + fmt, "refs/heads") or ""
+    branches = []
+    for line in refs.splitlines():
+        f = (line.split("\0") + [""] * 5)[:5]
+        ahead, behind, gone = track(f[3]) if f[2] else (None, None, False)
+        branches.append({"name": f[0], "sha": f[1], "upstream": f[2] or None, "ahead": ahead, "behind": behind,
+                         "gone": gone, "lastCommitAt": int(f[4]) * 1000 if f[4].isdigit() else None})
+    e["branchesTruncated"] = len(branches) > 200
+    e["branches"] = branches[:200]
+    local_names = {b["name"] for b in branches}
+
+    n = git(path, "rev-list", "--count", "--branches", "--not", "--remotes")
+    e["unpushedCommits"] = int(n.strip()) if n and n.strip().isdigit() else None
+
+    remote_refs = set((git(path, "for-each-ref", "--format=%(refname)", "refs/remotes") or "").split())
+    od = (git(path, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD", ok_codes=(0, 1)) or "").strip()
+    if od.startswith("origin/") and od[7:] in local_names:
+        e["defaultBranch"] = od[7:]
+    else:
+        e["defaultBranch"] = next((b for b in ("main", "master") if b in local_names), branch)
+
+    remotes = {}
+    for line in (git(path, "remote", "-v") or "").splitlines():
+        m = re.match(r"^(\S+)\s+(.*?)\s+\((fetch|push)\)$", line)
+        if not m:
+            continue
+        r = remotes.setdefault(m.group(1), {"name": m.group(1), "url": None, "pushUrl": None})
+        if m.group(3) == "fetch" and r["url"] is None:
+            r["url"] = m.group(2)
+        elif m.group(3) == "push" and r["pushUrl"] is None:
+            r["pushUrl"] = m.group(2)
+    for name in sorted(remotes):
+        r = remotes[name]
+        if r["pushUrl"] == r["url"]:
+            r["pushUrl"] = None
+        info = parse_remote(r["url"])
+        head = {"tracked": False, "ahead": None, "behind": None}
+        ref = "refs/remotes/%s/%s" % (name, branch) if branch else None
+        if ref and ref in remote_refs and sha:
+            c = git(path, "rev-list", "--left-right", "--count", "%s...HEAD" % ref)
+            lr = (c or "").split()
+            if len(lr) == 2:
+                head = {"tracked": True, "behind": int(lr[0]), "ahead": int(lr[1])}
+        e["remotes"].append({"name": name, "url": strip_credentials(r["url"]),
+                             "pushUrl": strip_credentials(r["pushUrl"]),
+                             "resolvedHost": info["resolvedHost"], "port": info["port"], "path": info["path"],
+                             "head": head})
+
+    fetched = [t for t in (mtime_ms(os.path.join(git_dir, "FETCH_HEAD")),
+                           mtime_ms(os.path.join(common, "FETCH_HEAD"))) if t]
+    e["fetchedAt"] = max(fetched) if fetched else None
+
+    if git(path, "rev-parse", "-q", "--verify", "refs/stash", ok_codes=(0, 1)):
+        n = git(path, "rev-list", "--walk-reflogs", "--count", "refs/stash")
+        e["stashCount"] = int(n.strip()) if n and n.strip().isdigit() else 0
+
+    if e["kind"] == "main":
+        e["worktrees"] = worktrees(path, e["defaultBranch"] if e["defaultBranch"] in local_names else None)
+
+
+def worktrees(path, default):
+    raw = git(path, "worktree", "list", "--porcelain") or ""
+    items, cur = [], None
+    for line in raw.splitlines() + [""]:
+        if not line:
+            if cur:
+                items.append(cur)
+            cur = None
+            continue
+        k, _, v = line.partition(" ")
+        if k == "worktree":
+            cur = {"path": v, "branch": None, "sha": None, "prunable": False, "locked": False,
+                   "mergedIntoDefault": None}
+        elif cur is None:
+            continue
+        elif k == "HEAD":
+            cur["sha"] = v
+        elif k == "branch":
+            cur["branch"] = v[len("refs/heads/"):] if v.startswith("refs/heads/") else v
+        elif k == "locked":
+            cur["locked"] = True
+        elif k == "prunable":
+            cur["prunable"] = True
+        elif k == "bare":
+            cur["bare"] = True
+    res = []
+    for w in items[1:]:   # the first entry is the main work tree itself
+        w.pop("bare", None)
+        if default and w["sha"]:
+            rc = git_rc(path, "merge-base", "--is-ancestor", w["sha"], "refs/heads/" + default)
+            w["mergedIntoDefault"] = None if rc not in (0, 1) else rc == 0
+        res.append(w)
+    return res
+
+
+def cmd_repos(req):
+    started = time.time()
+    roots = req.get("roots", DEFAULT_ROOTS)
+    if not isinstance(roots, list) or not roots or len(roots) > 20:
+        raise Usage("roots: a list of 1 to 20 paths")
+    excludes = req.get("excludes", DEFAULT_EXCLUDES)
+    if not isinstance(excludes, list) or len(excludes) > 100 or \
+            not all(isinstance(x, str) and 0 < len(x) <= 200 for x in excludes):
+        raise Usage("excludes: at most 100 globs of 1 to 200 characters")
+    max_depth = int_arg(req, "maxDepth", 5, 1, 8)
+    budget = int_arg(req, "budgetSec", 240, 1, 280)
+    max_repos = int_arg(req, "maxRepos", 2000, 1, 10000)
+    deadline = started + budget
+    rx = [glob_regex(x) for x in excludes]
+
+    out_roots, todo, seen = [], [], set()
+    for raw in roots:
+        real, err = resolve(raw)
+        r = {"root": display_root(raw), "path": real, "exists": False, "complete": False, "error": err}
+        out_roots.append(r)
+        if err:
+            continue
+        if not os.path.isdir(real):
+            r["error"] = "missing"
+            continue
+        r["exists"] = True
+        paths, complete = discover(real, rx, max_depth, deadline, max_repos)
+        r["complete"] = complete
+        for p in paths:
+            if p not in seen and len(seen) < max_repos:
+                seen.add(p)
+                todo.append((p, real, r))
+        if len(seen) >= max_repos:
+            r["complete"] = False
+    repos, errors, truncated = [], [], False
+    for p, root, r in todo:
+        if time.time() > deadline:
+            truncated = True
+            r["complete"] = False
+            continue
+        e = scan_repo(p, root)
+        repos.append(e)
+        if e["error"]:
+            errors.append({"path": p, "error": e["error"]})
+    truncated = truncated or any(r["exists"] and not r["complete"] for r in out_roots)
+    out({"ok": True, "host": os.uname().nodename, "user": login_user(), "home": home(), "time": now_ms(),
+         "elapsedMs": int((time.time() - started) * 1000), "truncated": truncated,
+         "unscanned": [r["root"] for r in out_roots if r["exists"] and not r["complete"]],
+         "roots": out_roots, "repos": repos, "errors": errors})
+
+
+def int_arg(req, key, default, lo, hi):
+    v = req.get(key, default)
+    if v is None:
+        v = default
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise Usage("%s: a number" % key)
+    return int(max(lo, min(hi, v)))
+
+
+# --- sizes ------------------------------------------------------------------
+
+def du(path, timeout):
+    """(bytes, error) from `du -s -B1 -x`."""
+    try:
+        p = subprocess.run(["du", "-s", "-B1", "-x", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    except OSError:
+        return None, "missing"
+    m = re.match(rb"^(\d+)\s", p.stdout)
+    n = int(m.group(1)) if m else None
+    if p.returncode != 0:
+        err = p.stderr.decode("utf-8", "replace")
+        if "Permission denied" in err:
+            return n, "permission"
+        if "No such file" in err:
+            return None, "missing"
+        return n, "permission" if n is not None else "missing"
+    return n, None
+
+
+def cmd_sizes(req):
+    started = time.time()
+    paths = req.get("paths")
+    if not isinstance(paths, list) or len(paths) > 500:
+        raise Usage("paths: a list of at most 500 paths")
+    budget = int_arg(req, "budgetSec", 180, 1, 280)
+    per = int_arg(req, "perPathSec", 30, 1, 120)
+    deadline = started + budget
+    res, truncated = [], False
+    for raw in paths:
+        e = {"path": raw if isinstance(raw, str) else None, "bytes": None, "gitBytes": None, "error": None}
+        res.append(e)
+        real, err = resolve(raw)
+        if err:
+            e["error"] = err
+            continue
+        if not os.path.exists(real):
+            e["error"] = "missing"
+            continue
+        left = deadline - time.time()
+        if left < 1:
+            e["error"] = "timeout"
+            truncated = True
+            continue
+        e["bytes"], e["error"] = du(real, min(per, left))
+        g = os.path.join(real, ".git")
+        if e["error"] is None and os.path.isdir(g) and not os.path.islink(g):
+            left = deadline - time.time()
+            if left >= 1:
+                e["gitBytes"], _ = du(g, min(per, left))
+    out({"ok": True, "elapsedMs": int((time.time() - started) * 1000), "truncated": truncated, "sizes": res})
+
+
+# --- docker -----------------------------------------------------------------
+
+UNITS = {"B": 1, "KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12, "PB": 1e15,
+         "KIB": 1024, "MIB": 1024 ** 2, "GIB": 1024 ** 3, "TIB": 1024 ** 4}
+
+
+def human_bytes(s):
+    m = re.match(r"^\s*([\d.]+)\s*([A-Za-z]+)\s*$", str(s or ""))
+    if not m or m.group(2).upper() not in UNITS:
+        return None
+    try:
+        return int(float(m.group(1)) * UNITS[m.group(2).upper()])
+    except ValueError:
+        return None
+
+
+def docker(args, timeout, partial=False):
+    """stdout of one docker command, or None when it failed. With partial,
+    what it printed even on failure (a container removed between `ps` and
+    `inspect` fails the batch but the others are printed)."""
+    try:
+        p = subprocess.run(["docker"] + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout.decode("utf-8", "replace") if p.returncode == 0 or partial else None
+
+
+# Only these fields leave `docker inspect`: never Config.Env, Cmd, Entrypoint or Args.
+INSPECT_FMT = "\t".join("{{json %s}}" % f for f in (
+    ".Id", ".Name", ".Config.Image", ".Image", ".State.Status", ".Config.Labels", ".Mounts", ".Created")) + \
+    "\t{{with index .State \"Health\"}}{{json .Status}}{{else}}null{{end}}"
+
+
+def cmd_docker(_req):
+    started = time.time()
+    ids = docker(["ps", "-a", "--no-trunc", "--format", "{{.ID}}"], 30)
+    if ids is None:
+        out({"ok": True, "available": False, "elapsedMs": int((time.time() - started) * 1000)})
+    ids = [i for i in ids.split() if re.match(r"^[0-9a-f]{12,64}$", i)]
+    containers = []
+    for i in range(0, len(ids), 100):
+        raw = docker(["inspect", "--type", "container", "--format", INSPECT_FMT] + ids[i:i + 100], 60,
+                     partial=True) or ""
+        for line in raw.splitlines():
+            f = line.split("\t")
+            if len(f) != 9:
+                continue
+            try:
+                cid, name, image, image_id, state, labels, mounts, created, health = [json.loads(x) for x in f]
+            except ValueError:
+                continue
+            labels = labels if isinstance(labels, dict) else {}
+            containers.append({
+                "id": cid, "name": (name or "").lstrip("/"), "image": image, "imageId": image_id,
+                "repoDigest": None, "state": state, "health": health, "createdAt": created,
+                "labels": {k: labels[k] for k in LABEL_KEYS if k in labels},
+                "mounts": [{"type": m.get("Type"), "name": m.get("Name"), "source": m.get("Source"),
+                            "destination": m.get("Destination"), "rw": bool(m.get("RW"))}
+                           for m in (mounts or []) if isinstance(m, dict)]})
+    image_ids = sorted({c["imageId"] for c in containers if c["imageId"]})
+    digests = {}
+    for i in range(0, len(image_ids), 100):
+        raw = docker(["image", "inspect", "--format", "{{json .Id}}\t{{json .RepoDigests}}"] +
+                     image_ids[i:i + 100], 60, partial=True) or ""
+        for line in raw.splitlines():
+            try:
+                iid, rd = [json.loads(x) for x in line.split("\t")]
+            except ValueError:
+                continue
+            digests[iid] = rd or []
+    for c in containers:
+        rd = digests.get(c["imageId"]) or []
+        repo = (c["image"] or "").split("@")[0]
+        repo = repo.rsplit(":", 1)[0] if ":" in repo.rsplit("/", 1)[-1] else repo
+        c["repoDigest"] = next((d for d in rd if d.split("@")[0] == repo), rd[0] if rd else None)
+    volumes = None
+    left = max(5, 80 - (time.time() - started))
+    df = docker(["system", "df", "-v", "--format", "{{json .}}"], min(60, left))
+    if df:
+        try:
+            d = json.loads(df)
+            volumes = [{"name": v.get("Name"), "bytes": human_bytes(v.get("Size")),
+                        "links": v.get("Links") if isinstance(v.get("Links"), int) else
+                        (int(v["Links"]) if str(v.get("Links", "")).isdigit() else None)}
+                       for v in (d.get("Volumes") or []) if isinstance(v, dict)]
+        except ValueError:
+            volumes = None
+    if volumes is None:
+        vl = docker(["volume", "ls", "--format", "{{.Name}}"], 20) or ""
+        volumes = [{"name": n, "bytes": None, "links": None} for n in vl.split()]
+    out({"ok": True, "available": True, "elapsedMs": int((time.time() - started) * 1000),
+         "containers": containers, "volumes": volumes})
+
+
+# --- sessions ---------------------------------------------------------------
+
+WINDOW = 256 * 1024
+WRAPPERS = ("<command-", "<local-command-")
+
+
+def iso_ms(s):
+    if not isinstance(s, str):
+        return None
+    m = re.match(r"^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(\.\d+)?Z?$", s)
+    if not m:
+        return None
+    import calendar
+    t = calendar.timegm(tuple(int(x) for x in m.groups()[:6]))
+    return int((t + float("0" + (m.group(7) or ""))) * 1000)
+
+
+def last_line(text):
+    for line in reversed((text or "").splitlines()):
+        if line.strip():
+            return line.strip()
+    return None
+
+
+def read_window(path, start, size):
+    with open(path, "rb") as f:
+        f.seek(start)
+        data = f.read(size)
+    lines = data.split(b"\n")
+    if start > 0:
+        lines = lines[1:]          # partial first line
+    if start + size < os.path.getsize(path):
+        lines = lines[:-1]         # partial last line
+    for l in lines:
+        if l.strip():
+            try:
+                d = json.loads(l)
+            except ValueError:
+                continue
+            if isinstance(d, dict):
+                yield d
+
+
+def user_text(d):
+    if d.get("type") != "user" or d.get("isMeta") or d.get("isCompactSummary") or \
+            d.get("isVisibleInTranscriptOnly") or d.get("isSidechain"):
+        return None
+    msg = d.get("message")
+    c = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(c, str):
+        text = c
+    elif isinstance(c, list):
+        if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
+            return None
+        text = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+    else:
+        return None
+    text = text.strip()
+    if not text or text.startswith(WRAPPERS):
+        return None
+    return text
+
+
+def assistant_text(d):
+    msg = d.get("message")
+    c = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        texts = [b.get("text") for b in c if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
+        return texts[-1] if texts else None
+    return None
+
+
+def claude_files(since):
+    """[(mtime_ms, path, id)] of top-level Claude transcripts newer than since."""
+    res = []
+    for p in glob.glob(os.path.join(home(), ".claude", "projects", "*", "*.jsonl")):
+        sid = os.path.basename(p)[:-6]
+        if not UUID.match(sid):
+            continue
+        t = mtime_ms(p)
+        if t is not None and t > since:
+            res.append((t, p, sid))
+    return res
+
+
+def live_claude():
+    """sessionId -> True for Claude processes alive now (~/.claude/sessions)."""
+    live = set()
+    for p in glob.glob(os.path.join(home(), ".claude", "sessions", "*.json")):
+        try:
+            with open(p) as f:
+                d = json.load(f)
+            pid = int(d.get("pid"))
+            os.kill(pid, 0)
+        except PermissionError:
+            pass
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if isinstance(d, dict) and d.get("sessionId"):
+            live.add(d["sessionId"])
+    return live
+
+
+def claude_session(path, sid, mtime, live):
+    size = os.path.getsize(path)
+    s = {"tool": "claude", "id": sid, "cwd": None, "gitBranch": None, "title": None, "firstPrompt": None,
+         "lastSummary": None, "startedAt": None, "lastActivityAt": mtime, "model": None, "version": None,
+         "kind": None, "archived": False, "messageCount": None, "bytes": size,
+         "active": sid in live, "activeReason": "process running" if sid in live else None}
+    whole = size <= 2 * WINDOW
+    head = list(read_window(path, 0, size if whole else WINDOW))
+    tail = head if whole else list(read_window(path, size - WINDOW, WINDOW))
+    titles = {}
+    last_ts = None
+    for d in head:
+        if s["cwd"] is None and isinstance(d.get("cwd"), str):
+            s["cwd"] = d["cwd"]
+        if s["gitBranch"] is None and isinstance(d.get("gitBranch"), str) and d["gitBranch"]:
+            s["gitBranch"] = d["gitBranch"]
+        if s["version"] is None and isinstance(d.get("version"), str):
+            s["version"] = d["version"]
+        if s["startedAt"] is None and iso_ms(d.get("timestamp")):
+            s["startedAt"] = iso_ms(d.get("timestamp"))
+        if s["firstPrompt"] is None:
+            t = user_text(d)
+            if t:
+                s["firstPrompt"] = cap(t, "prompt")
+        if not whole:
+            pick_title(d, titles)
+    last_assistant = None
+    for d in tail:
+        ts = iso_ms(d.get("timestamp"))
+        if ts:
+            last_ts = ts
+        pick_title(d, titles)
+        if d.get("type") == "assistant" and not d.get("isSidechain"):
+            t = assistant_text(d)
+            if t:
+                last_assistant = t
+            m = d.get("message")
+            if isinstance(m, dict) and isinstance(m.get("model"), str) and not m["model"].startswith("<"):
+                s["model"] = m["model"]
+        if isinstance(d.get("version"), str):
+            s["version"] = d["version"]
+    if whole:
+        s["messageCount"] = sum(1 for d in head if d.get("type") in ("user", "assistant"))
+    s["title"] = cap(titles.get("custom-title") or titles.get("ai-title") or titles.get("summary"), "title")
+    s["lastSummary"] = cap(last_line(last_assistant), "summary")
+    if last_ts:
+        s["lastActivityAt"] = max(last_ts, mtime) if mtime else last_ts
+    if s["startedAt"] is None:
+        s["startedAt"] = s["lastActivityAt"]
+    if s["cwd"] is None:
+        s["cwd"] = ""
+    return s
+
+
+def pick_title(d, titles):
+    t = d.get("type")
+    v = {"custom-title": d.get("customTitle"), "ai-title": d.get("aiTitle") or d.get("title"),
+         "summary": d.get("summary")}.get(t)
+    if isinstance(v, str) and v.strip():
+        titles[t] = v.strip()
+
+
+CODEX_COLS = {"id", "rollout_path", "updated_at", "source", "cwd", "title", "archived"}
+
+
+def codex_home():
+    return os.environ.get("CODEX_HOME") or os.path.join(home(), ".codex")
+
+
+def ro_connect(path):
+    c = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=5)
+    c.execute("PRAGMA query_only = 1")
+    return c
+
+
+def codex_state():
+    """(connection, name, columns) for the newest usable state database, or
+    (None, None, error)."""
+    dbs = []
+    for p in glob.glob(os.path.join(codex_home(), "state_*.sqlite")):
+        m = re.match(r"^state_(\d+)\.sqlite$", os.path.basename(p))
+        if m:
+            dbs.append((int(m.group(1)), p))
+    err = None
+    for _, p in sorted(dbs, reverse=True):
+        try:
+            c = ro_connect(p)
+            cols = {r[1] for r in c.execute("PRAGMA table_info(threads)")}
+        except sqlite3.Error as x:
+            err = cap("state database: %s" % x, "error")
+            continue
+        if CODEX_COLS <= cols:
+            return c, os.path.basename(p)[:-7], cols
+        c.close()
+        err = "state database has no usable threads table"
+    return None, None, err
+
+
+def codex_history():
+    dbs = []
+    for p in glob.glob(os.path.join(codex_home(), "thread_history_*.sqlite")):
+        m = re.match(r"^thread_history_(\d+)\.sqlite$", os.path.basename(p))
+        if m:
+            dbs.append((int(m.group(1)), p))
+    for _, p in sorted(dbs, reverse=True):
+        try:
+            c = ro_connect(p)
+            c.execute("SELECT thread_id, status, final_agent_item_id, rollout_ordinal FROM thread_turns LIMIT 0")
+            c.execute("SELECT item_json FROM thread_items LIMIT 0")
+            return c
+        except sqlite3.Error:
+            continue
+    return None
+
+
+def codex_skip(source, parent=None):
+    """Subagent and review threads (a JSON source naming a subagent, or an
+    attached parent) are not sessions of their own."""
+    if parent:
+        return True
+    s = (source or "").strip()
+    if not s.startswith("{"):
+        return False
+    try:
+        d = json.loads(s)
+    except ValueError:
+        return True
+    return not (isinstance(d, dict) and set(d) == {"custom"})
+
+
+def codex_kind(source):
+    s = (source or "").strip()
+    if s == "vscode":
+        return "desktop"
+    if s.startswith("{"):
+        try:
+            return "custom:%s" % json.loads(s)["custom"]
+        except (ValueError, KeyError, TypeError):
+            return None
+    return s or None
+
+
+def codex_rows(c, cols, since=None, ids=None):
+    want = ["id", "rollout_path", "created_at", "updated_at", "source", "cwd", "title", "archived"]
+    opt = ["created_at_ms", "updated_at_ms", "git_branch", "cli_version", "first_user_message", "model",
+           "name", "attached_thread_parent_id", "preview"]
+    sel = want + [o for o in opt if o in cols]
+    upd = "COALESCE(updated_at_ms, updated_at * 1000)" if "updated_at_ms" in cols else "updated_at * 1000"
+    q = "SELECT %s, %s AS upd FROM threads" % (", ".join(sel), upd)
+    args = []
+    if since is not None:
+        q += " WHERE %s > ?" % upd
+        args.append(since)
+    rows = []
+    for r in c.execute(q, args):
+        d = dict(zip(sel + ["upd"], r))
+        if codex_skip(d.get("source"), d.get("attached_thread_parent_id")):
+            continue
+        if not (d.get("preview") or d.get("first_user_message") or d.get("title")) and \
+                ("preview" in d or "first_user_message" in d):
+            continue   # a thread that never got a first message
+        if ids is not None and d["id"] not in ids:
+            continue
+        rows.append(d)
+    return rows
+
+
+def codex_turn_state(hist, tid):
+    """(newest turn status, the newest completed turn's final agent text)."""
+    if hist is None:
+        return None, None
+    try:
+        r = hist.execute("SELECT status FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1",
+                         (tid,)).fetchone()
+        status = r[0] if r else None
+        r = hist.execute("SELECT turn_id, final_agent_item_id FROM thread_turns WHERE thread_id = ? AND "
+                         "status = 'completed' AND final_agent_item_id IS NOT NULL "
+                         "ORDER BY rollout_ordinal DESC LIMIT 1", (tid,)).fetchone()
+        text = None
+        if r:
+            it = hist.execute("SELECT item_json FROM thread_items WHERE thread_id = ? AND turn_id = ? AND item_id = ?",
+                              (tid, r[0], r[1])).fetchone()
+            if it:
+                d = json.loads(it[0])
+                text = d.get("text") if isinstance(d, dict) else None
+        return status, text
+    except (sqlite3.Error, ValueError):
+        return None, None
+
+
+def rollout_last_message(path):
+    try:
+        size = os.path.getsize(path)
+        last = None
+        for d in read_window(path, max(0, size - WINDOW), WINDOW):
+            p = d.get("payload") if isinstance(d.get("payload"), dict) else {}
+            if d.get("type") == "event_msg" and p.get("type") == "task_complete" and p.get("last_agent_message"):
+                last = p["last_agent_message"]
+            elif d.get("type") == "event_msg" and p.get("type") == "agent_message" and p.get("message"):
+                last = p["message"]
+            elif d.get("type") == "response_item" and p.get("type") == "message" and p.get("role") == "assistant":
+                t = [b.get("text") for b in p.get("content") or [] if isinstance(b, dict) and b.get("text")]
+                if t:
+                    last = t[-1]
+        return last
+    except (OSError, ValueError):
+        return None
+
+
+def codex_session(d, hist):
+    tid = d["id"]
+    rp = d.get("rollout_path")
+    rmt = mtime_ms(rp) if rp else None
+    try:
+        size = os.path.getsize(rp) if rp else None
+    except OSError:
+        size = None
+    status, text = codex_turn_state(hist, tid)
+    if text is None and rp:
+        text = rollout_last_message(rp)
+    active = status == "inProgress" and rmt is not None and now_ms() - rmt < 30 * 60 * 1000
+    created = d.get("created_at_ms") or (d["created_at"] * 1000 if isinstance(d.get("created_at"), int) else None)
+    return {"tool": "codex", "id": tid, "cwd": d.get("cwd") or "", "gitBranch": d.get("git_branch") or None,
+            "title": cap(d.get("name") or d.get("title") or None, "title"),
+            "firstPrompt": cap(d.get("first_user_message") or None, "prompt"),
+            "lastSummary": cap(last_line(text), "summary"), "startedAt": created, "lastActivityAt": d["upd"],
+            "model": d.get("model"), "version": d.get("cli_version") or None, "kind": codex_kind(d.get("source")),
+            "archived": bool(d.get("archived")), "messageCount": None, "bytes": size, "active": active,
+            "activeReason": "turn in progress" if active else None}
+
+
+def rollout_files():
+    return glob.glob(os.path.join(codex_home(), "sessions", "*", "*", "*", "rollout-*.jsonl"))
+
+
+def rollout_meta(path):
+    try:
+        with open(path, "rb") as f:
+            line = f.readline(WINDOW)
+        d = json.loads(line)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or d.get("type") != "session_meta" or not isinstance(d.get("payload"), dict):
+        return None
+    return d["payload"]
+
+
+def rollout_rows(since=None):
+    """Codex sessions from rollout files, when there is no state database."""
+    rows = []
+    for p in rollout_files():
+        t = mtime_ms(p)
+        if t is None or (since is not None and t <= since):
+            continue
+        m = rollout_meta(p)
+        if not m or not m.get("id"):
+            continue
+        src = m.get("source")
+        src = json.dumps(src, separators=(",", ":")) if isinstance(src, dict) else src
+        if codex_skip(src):
+            continue
+        rows.append({"id": m["id"], "rollout_path": p, "created_at_ms": iso_ms(m.get("timestamp")), "upd": t,
+                     "source": src, "cwd": m.get("cwd"), "title": None, "archived": 0,
+                     "git_branch": (m.get("git") or {}).get("branch") if isinstance(m.get("git"), dict) else None,
+                     "cli_version": m.get("cli_version")})
+    return rows
+
+
+def encode_cursor(key):
+    return base64.urlsafe_b64encode(json.dumps(key, separators=(",", ":")).encode()).decode().rstrip("=")
+
+
+def decode_cursor(s):
+    try:
+        k = json.loads(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)).decode())
+        if isinstance(k, list) and len(k) == 3 and isinstance(k[0], int) and all(isinstance(x, str) for x in k[1:]):
+            return k
+    except (ValueError, TypeError, UnicodeDecodeError):
+        pass
+    raise Usage("cursor: not a cursor this scanner issued")
+
+
+def cmd_sessions(req):
+    since = req.get("since") or 0
+    if isinstance(since, bool) or not isinstance(since, (int, float)):
+        raise Usage("since: milliseconds since the epoch")
+    limit = int_arg(req, "limit", 200, 1, 300)
+    tools = req.get("tools", ["claude", "codex"])
+    if not isinstance(tools, list) or not set(tools) <= {"claude", "codex"}:
+        raise Usage('tools: a list of "claude" and/or "codex"')
+    cursor = decode_cursor(req["cursor"]) if req.get("cursor") else None
+
+    cands = []
+    claude_av = {"available": os.path.isdir(os.path.join(home(), ".claude", "projects"))}
+    if "claude" in tools and claude_av["available"]:
+        for t, p, sid in claude_files(since):
+            cands.append((t, "claude", sid, p))
+    codex_av = {"available": False, "stateDb": None, "error": None}
+    conn = hist = None
+    if "codex" in tools and os.path.isdir(codex_home()):
+        conn, name, cols = codex_state()
+        codex_av["available"] = True
+        if conn is not None:
+            codex_av["stateDb"] = name
+            try:
+                for d in codex_rows(conn, cols, since=since):
+                    cands.append((int(d["upd"] or 0), "codex", d["id"], d))
+            except sqlite3.Error as x:
+                codex_av["error"] = cap("state database: %s" % x, "error")
+            hist = codex_history()
+        else:
+            codex_av["error"] = cols
+            for d in rollout_rows(since):
+                cands.append((int(d["upd"]), "codex", d["id"], d))
+    cands.sort(key=lambda c: (c[0], c[1], c[2]))
+    if cursor:
+        ck = tuple(cursor)
+        cands = [c for c in cands if (c[0], c[1], c[2]) > ck]
+    page, more = cands[:limit], len(cands) > limit
+    live = live_claude() if any(c[1] == "claude" for c in page) else set()
+    sessions = []
+    for t, tool, sid, ref in page:
+        try:
+            sessions.append(claude_session(ref, sid, t, live) if tool == "claude" else codex_session(ref, hist))
+        except (OSError, ValueError) as x:
+            sessions.append({"tool": tool, "id": sid, "error": cap(str(x), "error")})
+    nxt = encode_cursor([page[-1][0], page[-1][1], page[-1][2]]) if more and page else None
+    out({"ok": True, "nextCursor": nxt, "claude": claude_av, "codex": codex_av, "sessions": sessions})
+
+
+def cmd_sessions_index(_req):
+    claude = sorted({sid for _, _, sid in claude_files(-1)})[:20000]
+    codex = []
+    if os.path.isdir(codex_home()):
+        conn, _, cols = codex_state()
+        if conn is not None:
+            codex = [d["id"] for d in codex_rows(conn, cols)]
+        else:
+            codex = [d["id"] for d in rollout_rows()]
+    out({"ok": True, "claude": claude, "codex": sorted(set(codex))[:20000]})
+
+
+def codex_active(limit=50):
+    """Active Codex threads for claude-mgr `status`: the newest turn is in
+    progress and the rollout changed within 30 minutes. Read-only SQLite."""
+    if not os.path.isdir(codex_home()):
+        return {"available": False}
+    conn, _, cols = codex_state()
+    hist = codex_history()
+    if conn is None or hist is None:
+        return {"available": True, "active": [], "error": cols if conn is None else "no thread history database"}
+    try:
+        ids = [r[0] for r in hist.execute(
+            "SELECT t.thread_id FROM thread_turns t WHERE t.status = 'inProgress' AND t.rollout_ordinal = "
+            "(SELECT MAX(rollout_ordinal) FROM thread_turns u WHERE u.thread_id = t.thread_id)")]
+        rows = codex_rows(conn, cols, ids=set(ids)) if ids else []
+    except sqlite3.Error as x:
+        return {"available": True, "active": [], "error": cap(str(x), "error")}
+    res = []
+    for d in sorted(rows, key=lambda d: -(d["upd"] or 0)):
+        rmt = mtime_ms(d["rollout_path"]) if d.get("rollout_path") else None
+        if rmt is None or now_ms() - rmt >= 30 * 60 * 1000:
+            continue
+        res.append({"id": d["id"], "cwd": d.get("cwd"), "title": cap(d.get("name") or d.get("title") or None, "title"),
+                    "updatedAt": d["upd"], "kind": codex_kind(d.get("source"))})
+    return {"available": True, "active": res[:limit]}
+
+
+# --- version ----------------------------------------------------------------
+
+def which(name):
+    for d in [os.path.join(home(), ".local", "bin")] + os.environ.get("PATH", "").split(os.pathsep):
+        p = os.path.join(d, name)
+        if d and os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def cmd_version(_req):
+    out({"ok": True, "scanner": "repo-scan", "version": VERSION, "host": os.uname().nodename,
+         "user": login_user(), "home": home(), "time": now_ms(),
+         "python": "%d.%d" % sys.version_info[:2], "git": git_version(),
+         "docker": which("docker") is not None, "claude": which("claude") is not None,
+         "codex": which("codex") is not None})
+
+
+# --- main -------------------------------------------------------------------
+
+VERBS = {"version": (cmd_version, False), "repos": (cmd_repos, True), "sizes": (cmd_sizes, True),
+         "docker": (cmd_docker, False), "sessions": (cmd_sessions, True),
+         "sessions-index": (cmd_sessions_index, False)}
+
+
+def read_request():
+    if sys.stdin is None or sys.stdin.isatty():
+        return {}
+    data = sys.stdin.buffer.read(MAX_STDIN + 1)
+    if len(data) > MAX_STDIN:
+        fail("stdin is larger than 64 KiB", code=2)
+    if not data.strip():
+        return {}
+    try:
+        req = json.loads(data.decode("utf-8"))
+    except ValueError:
+        fail("stdin must be one JSON object", code=2)
+    if not isinstance(req, dict):
+        fail("stdin must be one JSON object", code=2)
+    return req
+
+
+def main():
+    forced = os.environ.get("SSH_ORIGINAL_COMMAND")
+    if forced is not None:
+        try:
+            argv = shlex.split(forced)
+        except ValueError:
+            fail("unparsable command", code=2)
+        if argv and os.path.basename(argv[0]) == "repo-scan":
+            argv = argv[1:]
+    else:
+        argv = sys.argv[1:]
+    if len(argv) != 1 or argv[0] not in VERBS:
+        fail("usage: repo-scan {%s}" % "|".join(VERBS), code=2)
+    fn, wants_stdin = VERBS[argv[0]]
+    req = read_request() if wants_stdin else {}
+    try:
+        fn(req)
+    except Usage as u:
+        fail(str(u), code=2)
+
+
+if __name__ == "__main__":
+    main()

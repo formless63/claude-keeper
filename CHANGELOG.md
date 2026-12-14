@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.4.0 (2026-12-14)
+
+- `repo-scan`, a read-only inventory as JSON, one Python 3.8+ file with no
+  dependencies: `version`, `repos` (every git repository under the scan
+  roots: head, last commit, root commits, status counts and dirty mtimes,
+  upstream, branches, remotes with credentials stripped and ssh aliases
+  resolved, fetch age, stashes, worktrees, AGENTS.md counts), `sizes`
+  (`du` with per-path and total budgets), `docker` (containers with
+  allow-listed labels and mounts, repo digests, volume sizes; never env or
+  command lines), `sessions` (Claude Code and Codex session metadata, paged)
+  and `sessions-index`. Every path must resolve under the home directory,
+  `/srv` or `/opt` (never `/`, system directories or `~/.ssh`); git runs
+  with `GIT_OPTIONAL_LOCKS=0` so reading never rewrites an index. It can be
+  a server's forced command on its own (`install.sh --repo-scan-only`).
+- claude-mgr passes `version`, `repos`, `sizes`, `docker`, `sessions` and
+  `sessions-index` through to `repo-scan`, and adds `git` (`fetch`;
+  `pull` as `merge --ff-only` on a clean tree; `push` of the checked-out
+  branch only when the remote branch exists and is an ancestor of `HEAD`,
+  never to GitHub, never forced, no tags) and `codex-start`.
+- `codex-start` decision (checked on Codex CLI 0.177.4 against the managed
+  app-server daemon): a thread started through the daemon is recorded with
+  source `vscode`, so the Codex clients' default list shows it, and its turn
+  finishes after the caller disconnects. `codex exec --remote unix://` also
+  records `vscode`, but refuses `--cd` and runs in the daemon's own folder,
+  so `codex-start` uses **proxy mode**: the app-server protocol
+  (`thread/start` with `cwd`, then `turn/start`) over the daemon's control
+  socket, which speaks WebSocket. Plain `codex exec --cd` (source `exec`,
+  hidden from the clients' default list) is only the fallback when the
+  daemon cannot be reached.
+- claude-mgr `status` has a `codex` block: Codex threads with a turn in
+  progress, from a read-only query of Codex's state database.
+- `install.sh` installs `repo-scan`; `--repo-scan-only` installs only it.
+  `claude-keeper uninstall` removes it.
+
 ## 1.3.1 (2026-12-14)
 
 Adds the 1.2.0 work (built 2026-12-07 alongside 1.3.0 and not released

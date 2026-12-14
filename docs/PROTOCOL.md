@@ -1,4 +1,4 @@
-# claude-mgr protocol
+# claude-mgr and repo-scan protocol
 
 `claude-mgr` is one command with a fixed set of verbs. Each call prints exactly
 one JSON object on stdout and exits.
@@ -53,6 +53,9 @@ claude-mgr status
   "credentialsUpdatedAt": 1794600000000,
   "signIn": null
  },
+ "codex": {"available": true, "active": [
+  {"id": "01a2…", "cwd": "/home/alice/code/app", "title": "Review the importer",
+   "updatedAt": 1794699990000, "kind": "desktop"}]},
  "updates": {
   "enabled": true, "dryRun": false, "lastRun": 1794699000000,
   "claude": {"installed": "2.1.346", "daemon": "2.1.346"},
@@ -93,6 +96,7 @@ claude-mgr status
 | `projectsDir` | Where `create` makes folders (`$CLAUDE_MGR_PROJECTS`, default `~/projects`). |
 | `auth` | The host's sign-in, as in [`auth status`](#auth). Everything but `account` is read from files; `account` is the last `claude auth status`, reused for up to 10 minutes unless the stored login changed since (`account.checkedAt` says when it was read). Cheap to poll. |
 | `updates` | Auto-update ([README](../README.md#auto-update)). `enabled` is false when keeper-update isn't installed or is switched off. `claude.installed` / `codex.installed` are read now; `claude.daemon`, `codex.latest` and `pending` come from keeper-update's last run (`lastRun`, ms). `pending` lists sessions still on an older version: `action` `"restart"` (due at the next run) or `"skip"` with the `reason`. `kind`: `claude-bg`, `claude-tmux`, `codex-tmux`, `codex-app-server`. |
+| `codex` | Codex threads with a turn in progress (the newest turn is `inProgress` and its rollout file changed in the last 30 minutes), at most 50, from a read-only query of Codex's state database. `kind`: `desktop` (source `vscode`), `cli`, `exec`, `appServer`, or `custom:<name>`. `{"available": false}` without Codex. Needs `repo-scan` beside `claude-mgr`. |
 | `id` | Short id when there is one, else the session id. Use it for the other verbs. |
 | `shortId` | Background sessions only; `null` for interactive ones. |
 | `kind` | As reported by `claude agents --json`: `"background"` or an interactive kind. |
@@ -334,9 +338,337 @@ login up within about 30 s, so poll `auth status` until `daemon.state` is
 `{"ok": true, "handle": "...", "result": "cancelled"}` (or `"not running"` when
 there was nothing to cancel).
 
+## Repository inventory: repo-scan and the claude-mgr pass-through
+
+claude-keeper 1.4.0 adds `repo-scan`, a read-only inventory of a host's git
+repositories, Docker containers and Claude Code / Codex sessions. It is one
+Python 3.8+ file with no dependencies, so it also runs on servers that have no
+Claude Code: copy it to `~/.local/bin/repo-scan` (or run
+`install.sh --repo-scan-only` from a checkout) and give the dashboard a key
+forced to it:
+
+```
+command="~/.local/bin/repo-scan",restrict ssh-ed25519 AAAA… myapp-repo-scan@host
+```
+
+It has the same calling rules as `claude-mgr` (one JSON object out; exit 0, 1
+or 2; the verb from `SSH_ORIGINAL_COMMAND` parsed with `shlex`, a leading
+`repo-scan` accepted). Its verbs take no arguments; `repos`, `sizes` and
+`sessions` read one JSON object on stdin (at most 64 KiB; empty means the
+defaults). It has no verb that writes.
+
+On a host with claude-keeper, `claude-mgr version | repos | sizes | docker |
+sessions | sessions-index` run the `repo-scan` installed beside it with the
+same stdin and return its reply and exit code unchanged, so the existing
+claude-mgr key reaches them. `claude-mgr git` and `claude-mgr codex-start`
+(below) are the only verbs that change anything.
+
+### Rules every repo-scan verb follows
+
+- **Paths.** `~` and `~/…` expand to the login user's home. Every path is
+  resolved (symlinks followed) and must equal or sit under an allowed prefix:
+  the home directory, `/srv` or `/opt`. `/`, `/proc`, `/sys`, `/dev`, `/etc`,
+  `/boot`, `/root` (unless it is the home), anything inside `~/.ssh`, relative
+  paths and paths with a `..` component are refused as `"not allowed"`.
+- **Git.** Every call is `git -c safe.directory=* -c core.fsmonitor=false -c
+  core.untrackedCache=false …` with `GIT_OPTIONAL_LOCKS=0` (so `status` never
+  rewrites the index), `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=/bin/false`,
+  `LC_ALL=C`, `GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10"`,
+  and a 10 s timeout. Read verbs make no network calls.
+- **Never read:** `.env*`, compose files, working-tree contents (except
+  `AGENTS.md` at a repository's top level, counted, never returned, and only
+  when it resolves inside the repository), container environments or command
+  lines (`docker inspect` runs with a template that selects only the fields
+  below).
+- **Remote URLs.** Userinfo is removed before output: all of it for `https`,
+  `http`, `git` and other schemes (`https://user:token@host/…` and
+  `https://token@host/…` become `https://host/…`); the password only for
+  `ssh://` (`ssh://git@host/…` keeps `git@`). scp-style (`git@host:o/r.git`)
+  and alias remotes are resolved with `ssh -G <alias>` (reads the ssh config,
+  connects to nothing) for `resolvedHost` and `port`.
+- **Caps.** Commit subjects 200 characters, prompts 1,000, summaries 300,
+  titles 300, errors 300.
+
+### version
+
+```json
+{"ok": true, "scanner": "repo-scan", "version": "1.4.0", "host": "devbox", "user": "alice",
+ "home": "/home/alice", "time": 1797000000000, "python": "3.12", "git": "2.43.0",
+ "docker": true, "claude": true, "codex": true}
+```
+
+`docker`, `claude`, `codex`: the program is on the path (or in `~/.local/bin`).
+
+### repos
+
+stdin (all optional; these are the defaults):
+
+```json
+{"roots": ["~/code", "~/projects", "~/work", "~/stacks"],
+ "excludes": ["**/node_modules/**", "**/.next/**", "**/vendor/**", "**/.venv/**", "**/target/**",
+              "**/dist/**", "**/build/**"],
+ "maxDepth": 5, "budgetSec": 240, "maxRepos": 2000}
+```
+
+At most 20 roots and 100 excludes. Discovery walks each root up to `maxDepth`
+(1–8) levels, never follows symlinks, skips `.git` directories and the
+`excludes` (globs on the path relative to the root: `**` spans directories,
+`*` does not), and treats a directory with a `.git` directory or file as a
+repository. It keeps walking inside one, so nested repositories and
+`.claude/worktrees/*` are found. A repository reached from two roots is
+listed once. `budgetSec` is capped at 280; past it, or past `maxRepos`, the
+reply has `"truncated": true`, the affected roots have `"complete": false`
+and are listed in `unscanned`.
+
+```json
+{"ok": true, "host": "devbox", "user": "alice", "home": "/home/alice", "time": 1797000000000,
+ "elapsedMs": 3000, "truncated": false, "unscanned": [],
+ "roots": [{"root": "~/code", "path": "/home/alice/code", "exists": true, "complete": true, "error": null}],
+ "repos": [{
+   "path": "/home/alice/code/app", "root": "/home/alice/code", "kind": "main",
+   "commonDir": "/home/alice/code/app/.git",
+   "head": {"branch": "main", "sha": "<40 hex>", "detached": false},
+   "defaultBranch": "main",
+   "lastCommit": {"sha": "<40 hex>", "at": 1796900000000, "subject": "feat: add export"},
+   "roots": ["<40 hex>"],
+   "status": {"staged": 0, "modified": 2, "untracked": 1, "conflicted": 0,
+              "oldestDirtyMtime": 1796000000000, "newestDirtyMtime": 1796800000000, "operation": null},
+   "upstream": {"ref": "origin/main", "ahead": 0, "behind": 3},
+   "unpushedCommits": 4,
+   "branches": [{"name": "main", "sha": "<40 hex>", "upstream": "origin/main", "ahead": 0, "behind": 3,
+                 "gone": false, "lastCommitAt": 1796900000000}],
+   "branchesTruncated": false,
+   "remotes": [{"name": "origin", "url": "git@github.com:owner/app.git", "pushUrl": null,
+                "resolvedHost": "github.com", "port": null, "path": "owner/app",
+                "head": {"tracked": true, "ahead": 0, "behind": 3}}],
+   "fetchedAt": 1796950000000, "stashCount": 0,
+   "worktrees": [{"path": "/home/alice/code/app/.claude/worktrees/x", "branch": "work/x", "sha": "<40 hex>",
+                  "prunable": false, "locked": false, "mergedIntoDefault": true}],
+   "agentsMd": {"bytes": 9100, "lines": 180, "datedLines": 2, "beadsCommands": false},
+   "claudeMd": true, "beadsDir": false, "error": null}],
+ "errors": [{"path": "/home/alice/code/big", "error": "git status timed out"}]}
+```
+
+| Field | Meaning |
+|---|---|
+| `roots[].error` | `null`, `"not allowed"` (outside the allowed prefixes, see above) or `"missing"`. |
+| `kind` | `main` (its own git directory) or `worktree` (a linked work tree; `commonDir` is the main copy's). |
+| `head` | `branch` is `null` when detached; `sha` is `null` in a repository without commits. |
+| `defaultBranch` | `origin/HEAD`'s branch when it exists locally, else `main` or `master`, else the checked-out branch. |
+| `roots` | Root commits (`rev-list --max-parents=0 HEAD`), at most 5, sorted. |
+| `status` | Counts from `status --porcelain=v2` (untracked directories count once; ignored files never). The mtimes are of at most 200 dirty paths. `operation`: `merge`, `rebase`, `cherry-pick`, `revert`, `bisect` or `null`. |
+| `upstream` | The checked-out branch's upstream with ahead/behind as of the last fetch (`null` counts when it is gone), or `null`. |
+| `unpushedCommits` | Commits on local branches that are on no remote-tracking branch. |
+| `branches` | At most 200 local branches; `ahead`/`behind` are `null` without an upstream; `gone` when the upstream no longer exists. |
+| `remotes[].head` | `HEAD` against `refs/remotes/<name>/<checked-out branch>`, when that ref exists. |
+| `remotes[].path` | The URL's path without leading `/` and trailing `.git`. Local remotes: `resolvedHost` `null`, `path` the URL. |
+| `fetchedAt` | `FETCH_HEAD`'s mtime: when this copy last fetched anything. |
+| `worktrees` | Main copies only: their linked work trees; `mergedIntoDefault` is whether the work tree's commit is in the default branch. |
+| `agentsMd` | `AGENTS.md` at the top level: size, lines, lines with a `20YY-MM-DD` date, and whether it mentions `bd ready|create|show|close|update|list`. `null` when absent or a symlink out of the repository. |
+| `error` | Why this repository's entry is partial (a git timeout, not a work tree), else `null`. Also listed in the top-level `errors`. |
+
+Roughly 60 ms per repository; a few hundred kilobytes for 50 repositories.
+
+### sizes
+
+stdin `{"paths": ["/home/alice/code/app", "/srv/app/data"], "budgetSec": 180, "perPathSec": 30}`
+(at most 500 paths; `budgetSec` capped at 280, `perPathSec` at 120). Runs
+`du -s -B1 -x` per path; for a directory with a `.git` directory also on
+that.
+
+```json
+{"ok": true, "elapsedMs": 41000, "truncated": false,
+ "sizes": [{"path": "/home/alice/code/app", "bytes": 734003200, "gitBytes": 52428800, "error": null},
+           {"path": "/srv/app/data", "bytes": 1048576, "gitBytes": null, "error": "permission"},
+           {"path": "/etc", "bytes": null, "gitBytes": null, "error": "not allowed"}]}
+```
+
+`error`: `timeout` (also for paths skipped once the budget ran out, with
+`"truncated": true`), `not allowed`, `missing`, `permission` (some files
+could not be read: `bytes` is what could be counted).
+
+### docker
+
+No stdin. Needs the login user to reach the Docker daemon; otherwise
+`{"ok": true, "available": false}`.
+
+```json
+{"ok": true, "available": true, "elapsedMs": 4000,
+ "containers": [{"id": "<64 hex>", "name": "app-web-1", "image": "ghcr.io/owner/app:1.4.2",
+   "imageId": "sha256:<64 hex>", "repoDigest": "ghcr.io/owner/app@sha256:<64 hex>", "state": "running",
+   "health": "healthy", "createdAt": "2026-12-01T00:00:00.000000000Z",
+   "labels": {"com.docker.compose.project": "app", "com.docker.compose.service": "web",
+              "com.docker.compose.project.working_dir": "/home/alice/stacks/app",
+              "com.docker.compose.project.config_files": "/home/alice/stacks/app/compose.yaml",
+              "org.opencontainers.image.source": "https://github.com/owner/app"},
+   "mounts": [{"type": "volume", "name": "app_pg", "source": "/var/lib/docker/volumes/app_pg/_data",
+               "destination": "/var/lib/postgresql/data", "rw": true}]}],
+ "volumes": [{"name": "app_pg", "bytes": 312500000, "links": 1}]}
+```
+
+Only these labels are returned: compose project, service, working_dir,
+config_files; OCI source, revision, version, created, title. `health` is
+`null` without a health check. `repoDigest` prefers the digest of the
+image's own repository. Volume sizes come from `docker system df -v` (60 s;
+on a timeout every volume is listed with `bytes: null`).
+
+### sessions
+
+stdin `{"since": 1796000000000, "cursor": null, "limit": 200, "tools": ["claude", "codex"]}`
+(`limit` at most 300). Sessions whose last activity is after `since`, oldest
+first; page until `nextCursor` is `null` (the cursor is opaque).
+
+```json
+{"ok": true, "nextCursor": null,
+ "claude": {"available": true}, "codex": {"available": true, "stateDb": "state_5", "error": null},
+ "sessions": [
+  {"tool": "claude", "id": "<uuid>", "cwd": "/home/alice/code/app", "gitBranch": "main",
+   "title": "Export button", "firstPrompt": "Add a CSV export to …", "lastSummary": "Done: export lands in …",
+   "startedAt": 1796000000000, "lastActivityAt": 1796100000000, "model": "claude-…", "version": "2.1.346",
+   "kind": null, "archived": false, "messageCount": 214, "bytes": 1830000, "active": true,
+   "activeReason": "process running"},
+  {"tool": "codex", "id": "<thread id>", "cwd": "/home/alice/code/app", "gitBranch": "main",
+   "title": "Review the importer", "firstPrompt": "Review …", "lastSummary": "No blocking issues …",
+   "startedAt": 1796200000000, "lastActivityAt": 1796210000000, "model": "<model>", "version": "0.177.4",
+   "kind": "desktop", "archived": false, "messageCount": null, "bytes": 420000, "active": true,
+   "activeReason": "turn in progress"}]}
+```
+
+- **Claude Code:** `~/.claude/projects/*/<uuid>.jsonl` (top level only;
+  subagent folders are skipped), by file mtime. The first 256 KiB give the
+  first user message that is plain text (not a tool result, not `isMeta`, not
+  a `<command-…>`/`<local-command-…>` wrapper), `cwd`, `gitBranch`, `version`
+  and the first timestamp; the last 256 KiB give the last timestamp, the
+  newest title (`custom-title`, else `ai-title`, else `summary`), the model
+  and the last assistant text, whose last non-empty line is `lastSummary`.
+  `messageCount` counts `user` and `assistant` lines and is `null` for a file
+  larger than the two windows. `active`: a live Claude process has this
+  session (`~/.claude/sessions/*.json`).
+- **Codex:** the newest `~/.codex/state_*.sqlite` (or `$CODEX_HOME`) with a
+  usable `threads` table, opened read-only. Skipped: subagent and review
+  threads (a JSON `source` naming a subagent, or an attached parent thread)
+  and threads that never got a first message. `lastSummary` from
+  `thread_history_*.sqlite` (the newest completed turn's final agent
+  message), else the rollout file's last agent message. `active`: the
+  newest turn is `inProgress` and the rollout file changed in the last 30
+  minutes. `kind` maps `source`: `vscode` → `desktop`, `{"custom":"x"}` →
+  `custom:x`, otherwise the source (`cli`, `exec`, `appServer`). Without a
+  usable state database (`codex.error` says why) the rollout files under
+  `~/.codex/sessions` are read instead (`session_meta` line, same skip rule).
+
+Free text is capped but not redacted: redact on your side before storing.
+
+### sessions-index
+
+No stdin. Every top-level session id the host still has, at most 20,000
+each (use it to notice transcripts the host has deleted):
+
+`{"ok": true, "claude": ["<uuid>", …], "codex": ["<thread id>", …]}`
+
+### git (claude-mgr only)
+
+```
+claude-mgr git   < {"action": "push", "path": "/home/alice/code/app", "roots": ["~/code"], "remote": "forge"}
+```
+
+| Key | Rule |
+|---|---|
+| `action` | `fetch`, `pull` or `push`. |
+| `path` | Absolute. Resolved, it must be under an allowed prefix (as above), under one of `roots` (themselves resolved under the allowed prefixes; default the `repos` default roots), and be the top level of a git work tree. |
+| `remote` | `^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$` and an existing remote. Required for `push`; for `fetch`, absent means `--all`; ignored by `pull` (it uses the branch's upstream remote). |
+
+| Action | Precondition | Commands |
+|---|---|---|
+| `fetch` | — | `git fetch <remote>` (or `--all`). 60 s. |
+| `pull` | no `index.lock`; a branch is checked out with an upstream; no staged, modified or conflicted files (untracked files are fine); no operation in progress | `git fetch <upstream remote>`, then, when the upstream is ahead and `HEAD` is its ancestor, `git merge --ff-only --no-edit @{upstream}` (never `git pull`, so `pull.rebase` cannot apply). 90 s in all. |
+| `push` | `remote` given; none of its fetch or push URLs (after `insteadOf`) resolves to `github.com` or a subdomain, ssh aliases included; a branch is checked out; no operation in progress | `git fetch <remote>`; `refs/remotes/<remote>/<branch>` must exist and be an ancestor of `HEAD`; when `HEAD` is not ahead the result is `up to date`; else `git -c push.followTags=false -c remote.<remote>.mirror=false push --porcelain <remote> refs/heads/<branch>:refs/heads/<branch>`. Never `--force`, `--force-with-lease`, `--tags`, `--mirror` or `--delete`, never a `+` refspec. 90 s in all. |
+
+Repository hooks run as they would for the owner.
+
+```json
+{"ok": true, "action": "push", "path": "/home/alice/code/app", "remote": "forge", "branch": "main",
+ "result": "pushed 3 commits", "before": "<40 hex>", "after": "<40 hex>", "repo": {"…": "one entry of repos"}}
+```
+
+`result`: `fetched`; `fast-forwarded N commits` or `up to date`; `pushed N
+commits` or `up to date`. `before`/`after`: for `fetch` the upstream's commit
+(`null` without one), for `pull` `HEAD`, for `push` the remote branch.
+`remote` in a `pull` reply is the upstream's remote. `repo` is the copy's
+fresh `repos` entry.
+
+Refusal (exit 1, nothing changed except what a fetch brings in):
+`{"ok": false, "error": "<sentence>", "refusal": "<code>", "detail": "<git's last 300 characters or null>"}`
+with `refusal` one of `outside_roots`, `not_a_repo`, `detached_head`,
+`no_upstream`, `dirty`, `operation_in_progress`, `github_push`,
+`no_remote_branch`, `not_fast_forward`, `locked`, `auth`, `timeout`,
+`git_failed` (also: no remote with that name). A malformed request is exit 2.
+
+### codex-start (claude-mgr only)
+
+```
+claude-mgr codex-start   < {"path": "/home/alice/code/app", "prompt": "Review the importer and fix …"}
+```
+
+`path` follows the [`start`](#start) rule (an existing folder strictly under
+the home directory, outside `~/.claude`); `prompt` is 1 to 8,000
+characters and is never put on a command line.
+
+1. `codex` must be installed (`~/.local/bin/codex` or on the path), else
+   refusal `codex_missing`.
+2. Connect to the managed app-server daemon's control socket
+   (`~/.codex/app-server-control/app-server-control.sock`). If it does not
+   answer, run `codex app-server daemon start` (15 s) and try once more.
+3. **`proxy` mode** (the default): speak the app-server protocol over that
+   socket, which is WebSocket over a Unix socket (the bytes
+   `codex app-server proxy` relays): `initialize` (client name
+   `claude-keeper`), `initialized`, `thread/start {"cwd": path}`,
+   `turn/start {"threadId", "input": [{"type": "text", "text": prompt}]}`,
+   wait for `turn/started`, disconnect. The daemon keeps running the turn.
+4. **`local` mode**, only when the daemon cannot be reached at all: a
+   detached `codex exec --cd <path> --json -` with the prompt on stdin and
+   output in `~/.local/state/claude-keeper/codex-launch/<UTC stamp>-<8 hex>.jsonl`
+   (mode 600; files older than 7 days are removed), waiting up to 30 s for its
+   `thread.started` event.
+
+```json
+{"ok": true, "threadId": "<thread id>", "path": "/home/alice/code/app", "mode": "proxy", "pid": null}
+```
+
+`pid` is the `codex exec` process in `local` mode, else `null`. Refusals:
+`codex_missing`, `outside_home`, `no_thread` (with `detail`, and `threadId`
+when the thread started but its first turn did not). Approvals and sandbox
+follow the host's Codex configuration; no bypass flag is ever passed.
+
+**Why proxy mode.** Checked on Codex CLI 0.177.4 against a managed daemon: a
+thread started through the daemon is recorded in `~/.codex/state_5.sqlite`
+with `source = "vscode"` and the requested `cwd`, it is returned by the
+app-server's default `thread/list` (what the Codex clients show; `codex
+resume`'s picker shows the same interactive sources), and its turn ran to
+completion after the connection closed.
+`codex exec --remote unix://` also lands in the daemon with source `vscode`,
+but it refuses `--cd` ("configure other agent settings on the server") and
+the thread then runs in the daemon's own working directory, not the
+requested folder. `thread/start` carries `cwd`, so `codex-start` uses the
+protocol directly. Plain `codex exec` (the `local` fallback) records source
+`exec`, which the clients' default list and `codex resume` hide
+(`--include-non-interactive` shows them).
+
 ## Limits to set on the client
 
 The reference client (the dashboard this was built for) uses an 8 s connect
 deadline, 20 s per command (120 s for `create`, `start` and `remove`, 60 s for `auth start`, 120 s for
 `auth finish`) and caps stdout at 2 MiB.
 `status` on a busy host is a few kilobytes.
+
+For the inventory verbs:
+
+| Verb | Command deadline | Output cap |
+|---|---|---|
+| `version`, `sessions-index` | 20 s | 2 MiB |
+| `repos` | 300 s | 8 MiB |
+| `sizes` | 300 s | 2 MiB |
+| `docker` | 90 s | 4 MiB |
+| `sessions` | 60 s | 4 MiB |
+| `git` | 120 s | 2 MiB |
+| `codex-start` | 60 s | 64 KiB |
+

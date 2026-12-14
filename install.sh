@@ -6,13 +6,17 @@
 #   ./install.sh              install, or bring an install up to date
 #   ./install.sh --dry-run    print what would change, change nothing
 #   ./install.sh --no-start   don't start the tmux server unit now
+#   ./install.sh --repo-scan-only
+#                             install only the read-only scanner
+#                             (~/.local/bin/repo-scan), for a server that
+#                             is scanned but runs no sessions
 #
 # Runs as your normal user (no sudo), from a checkout of this repository.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERSION="$(cat "$SRC/VERSION")"
-DRY=0 UPDATE=0 NO_START=0
+DRY=0 UPDATE=0 NO_START=0 SCAN_ONLY=0
 NO_SYSTEMD="${CLAUDE_KEEPER_NO_SYSTEMD:-0}"   # tests only: skip systemctl/loginctl
 
 for a in "$@"; do
@@ -20,7 +24,8 @@ for a in "$@"; do
     --dry-run) DRY=1 ;;
     --update) UPDATE=1 ;;
     --no-start) NO_START=1 ;;
-    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --repo-scan-only) SCAN_ONLY=1 ;;
+    -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "install.sh: unknown option $a" >&2; exit 2 ;;
   esac
 done
@@ -51,6 +56,21 @@ place() {
   changed+=("$2")
   return 0
 }
+
+# --- the scanner alone (servers) -------------------------------------------
+if [ "$SCAN_ONLY" = 1 ]; then
+  say "claude-keeper $VERSION: repo-scan only$([ "$DRY" = 1 ] && echo ', dry run')"
+  command -v git >/dev/null || die "git is required"
+  command -v python3 >/dev/null || die "python3 is required"
+  python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || die "python3 3.8 or newer is required"
+  if place "$SRC/bin/repo-scan" "$BIN/repo-scan" 755; then say "Changed:"; say "  ${BIN/#$HOME/~}/repo-scan"
+  else say "Already up to date."; fi
+  if [ "$DRY" = 0 ]; then
+    "$BIN/repo-scan" version >/dev/null || die "$BIN/repo-scan version failed"
+    say "sha256: $(sha256sum "$BIN/repo-scan" | cut -d' ' -f1)"
+  fi
+  exit 0
+fi
 
 # --- prerequisites ---------------------------------------------------------
 say "claude-keeper $VERSION ($([ "$UPDATE" = 1 ] && echo update || echo install)$([ "$DRY" = 1 ] && echo ', dry run'))"
@@ -92,7 +112,7 @@ for p in tpm tmux-resurrect tmux-continuum; do
 done
 
 # --- scripts, tmux config, units -------------------------------------------
-for f in tmux-keeper claude-mgr claude-keeper keeper-update; do place "$SRC/bin/$f" "$BIN/$f" 755 || true; done
+for f in tmux-keeper claude-mgr claude-keeper keeper-update repo-scan; do place "$SRC/bin/$f" "$BIN/$f" 755 || true; done
 place "$SRC/tmux/keeper.conf" "$CFG/tmux/keeper.conf" 644 && conf_changed=1
 for u in "${UNIT_FILES[@]}"; do place "$SRC/systemd/$u" "$UNITS/$u" 644 && units_changed=1; done
 place "$SRC/systemd/tmux-spawn-scope.conf" "$UNITS/tmux-spawn-.scope.d/50-tmux-keeper.conf" 644 && units_changed=1

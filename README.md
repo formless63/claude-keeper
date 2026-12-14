@@ -26,8 +26,16 @@ control them.
   it in again with a code pasted into the dashboard. `remove` clears a stopped
   background session off the list (`claude rm`; the conversation is kept);
   `start` begins a new session in an existing project folder. See [docs/INTEGRATING.md](docs/INTEGRATING.md).
+- **`repo-scan`**: a read-only inventory of the host's git repositories
+  (branches, remotes with credentials stripped, sync state, worktrees),
+  Docker containers and volumes, and Claude Code / Codex session history, as
+  JSON. claude-mgr passes its verbs through and adds three fast-forward-only
+  git actions (`fetch`, `pull`, `push`; never to GitHub, never forced) and
+  `codex-start` (a new Codex thread in the host's Codex app-server). It is
+  one file, so it also runs alone on servers: `install.sh --repo-scan-only`.
+  See [docs/PROTOCOL.md](docs/PROTOCOL.md#repository-inventory-repo-scan-and-the-claude-mgr-pass-through).
 
-Per user, no root, no daemon of its own: a few systemd user units and two
+Per user, no root, no daemon of its own: a few systemd user units and a few
 Python scripts.
 
 ## Recommended workflow
@@ -129,7 +137,9 @@ claude-keeper status
 Keep the checkout: `claude-keeper update` pulls it. The installer:
 
 - clones TPM, tmux-resurrect and tmux-continuum into `~/.tmux/plugins` if missing;
-- installs `tmux-keeper`, `claude-mgr` and `claude-keeper` into `~/.local/bin`;
+- installs `tmux-keeper`, `claude-mgr`, `claude-keeper`, `keeper-update` and
+  `repo-scan` into `~/.local/bin` (`--repo-scan-only` installs just
+  `repo-scan`, for a server that is only scanned);
 - installs `~/.config/tmux/keeper.conf` and appends one line to `~/.tmux.conf`
   (after a backup): `source-file ~/.config/tmux/keeper.conf`. It must stay the
   last line, because TPM has to load after your own settings. If your config
@@ -183,6 +193,7 @@ Nothing changes: use tmux and Claude as usual. Things worth knowing:
 | `tmux-keeper-bg.service` | At boot, respawns the background sessions that were running. |
 | `tmux-spawn-.scope.d/50-tmux-keeper.conf` | Makes systemd stop tmux before its panes at shutdown, so the last save sees them. |
 | `claude-mgr` | JSON control surface for dashboards ([docs/PROTOCOL.md](docs/PROTOCOL.md)). |
+| `repo-scan` | Read-only repository, container and session inventory ([docs/PROTOCOL.md](docs/PROTOCOL.md#repository-inventory-repo-scan-and-the-claude-mgr-pass-through)). |
 | `keeper-update` + `keeper-update.timer` | Hourly: update Claude Code and Codex, restart idle sessions onto the new version, prune old versions. |
 | `claude-keeper` | status, update, dashboard keys, uninstall. |
 

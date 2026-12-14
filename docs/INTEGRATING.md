@@ -120,6 +120,38 @@ Use an SSH library in your server process (for Node, `ssh2`; Python,
   Record `auth start`, `finish` (result only, never the code) and `cancel`
   too. Reads don't need auditing.
 
+### 5. A repository inventory (optional)
+
+`repo-scan` ([PROTOCOL.md](PROTOCOL.md#repository-inventory-repo-scan-and-the-claude-mgr-pass-through))
+lets the app list every git repository, container and Claude Code / Codex
+session on a host, and keep that list itself (unlike sessions, this is
+inventory worth storing: copies, remotes, sync state, history).
+
+- **Agent hosts** (claude-keeper installed): nothing new to install or
+  authorize. The existing claude-mgr key reaches `repos`, `sizes`, `docker`,
+  `sessions`, `sessions-index` and `version`, plus `git` and `codex-start`.
+- **Other servers**: copy `bin/repo-scan` to `~/.local/bin/repo-scan`
+  (`chmod 755`; or `install.sh --repo-scan-only` from a checkout), run
+  `~/.local/bin/repo-scan version` there, and authorize a second app key
+  forced to it:
+  `command="~/.local/bin/repo-scan",restrict ssh-ed25519 AAAA… myapp-repo-scan@host`.
+  Append that line to `~/.ssh/authorized_keys` yourself (back the file up
+  first); `claude-keeper add-key` only accepts claude-mgr lines. That key can
+  read and nothing else: repo-scan has no verb that writes.
+- **Scan on a schedule** (every 10 minutes is plenty) with `repos`, `docker`
+  and `sessions` (send the newest `lastActivityAt` you have as `since`, and
+  page with `nextCursor`); run `sizes` and `sessions-index` less often (daily).
+  Use the deadlines and output caps in PROTOCOL.md's limits table.
+- **Actions** (owner only, confirm each, audit each): **Fetch**, **Pull**
+  (fast-forward only) and **Push** (fast-forward only; refused for GitHub
+  remotes, so a public push stays behind your own publish checks) through
+  `git`; **Launch Codex** through `codex-start`, which starts a thread in the
+  host's Codex app-server that the owner's Codex apps then show. Show the
+  `refusal` sentence when one comes back. Audit the action, path, remote and
+  result; for `codex-start` the prompt's length, not its text.
+- **Redact** `firstPrompt`, `lastSummary` and `title` with your own secret
+  patterns before storing them; repo-scan caps them but does not redact.
+
 ## What this does and doesn't give the app
 
 - It can: list sessions; stop one; pin, unpin, respawn or remove background ones; start a
@@ -127,8 +159,14 @@ Use an SSH library in your server process (for Node, `ssh2`; Python,
   a project folder under `~/projects` and start a pinned background session
   there with a prompt; see whether the host's Claude is signed in, and sign it
   in again with a code from the browser.
+- With claude-keeper 1.4.0 it can also: list the host's repositories,
+  containers and session history; fetch any repository under the scan
+  roots; fast-forward pull a clean one; fast-forward push a branch to an
+  existing non-GitHub remote branch; start a Codex thread in an existing
+  folder. A `repo-scan` key on a server can only read.
 - It can't: run a shell or any other program, read or write other files,
-  forward ports, or use the host as a jump box.
+  forward ports, or use the host as a jump box. It never force-pushes,
+  pushes tags, deletes branches or pushes to GitHub.
 - Be clear about the remaining power: someone who takes over the app (with its
   key store) can start Claude sessions with prompts of their choosing on every
   connected host. That is the feature. Protect the app like the hosts it

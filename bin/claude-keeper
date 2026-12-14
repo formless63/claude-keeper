@@ -161,7 +161,7 @@ cmd_uninstall() {
     mv "$HOME/.tmux.conf.tmp.$$" "$HOME/.tmux.conf"
   fi
   rm -f "$HOME/.config/tmux/keeper.conf" "$HOME/.local/bin/tmux-keeper" "$HOME/.local/bin/claude-mgr" \
-    "$HOME/.local/bin/keeper-update"
+    "$HOME/.local/bin/keeper-update" "$HOME/.local/bin/repo-scan"
   echo "Removed scripts, units and the ~/.tmux.conf line. Kept: ~/.tmux/plugins (TPM's), authorized keys"
   echo "(claude-keeper list-keys; they stop working now that claude-mgr is gone)."
   if [ "$purge" = 1 ]; then

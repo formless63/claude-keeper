@@ -62,7 +62,7 @@ check "dry run changes nothing" test ! -e "$HOME/.local/bin/tmux-keeper"
 check "dry run lists actions" grep -q "would" <<<"$out"
 
 "$REPO/install.sh" > "$T/first.log" 2>&1 || { cat "$T/first.log"; bad "install"; }
-for f in .local/bin/tmux-keeper .local/bin/claude-mgr .local/bin/claude-keeper .config/tmux/keeper.conf \
+for f in .local/bin/tmux-keeper .local/bin/claude-mgr .local/bin/claude-keeper .local/bin/repo-scan .config/tmux/keeper.conf \
          .config/systemd/user/tmux-server.service .config/systemd/user/tmux-spawn-.scope.d/50-tmux-keeper.conf \
          .tmux/plugins/tpm/tpm .tmux/plugins/tmux-resurrect/scripts/save.sh .local/state/claude-keeper/installed.json; do
   check "installed $f" test -e "$HOME/$f"
@@ -91,6 +91,17 @@ check "forced: unknown verb rejected" sh -c '! SSH_ORIGINAL_COMMAND="rm -rf /" c
 check "forced: bad id rejected" sh -c 'SSH_ORIGINAL_COMMAND="stop ../../x" claude-mgr | grep -q "bad session id"'
 check "forced: status allowed" sh -c 'SSH_ORIGINAL_COMMAND="claude-mgr status" claude-mgr | grep -q "\"ok\": true"'
 check "create: bad folder rejected" sh -c "echo '{\"folder\":\"../x\"}' | claude-mgr create | grep -q folder"
+check "status has a codex block" sh -c 'claude-mgr status | python3 -c "import json,sys; d=json.load(sys.stdin); assert \"available\" in d[\"codex\"]"'
+
+# repo-scan: the read-only scanner, alone (servers) and through claude-mgr
+check "repo-scan: forced version" sh -c 'SSH_ORIGINAL_COMMAND="repo-scan version" repo-scan | grep -q "\"scanner\":\"repo-scan\""'
+check "repo-scan: forced shell syntax rejected" sh -c '! SSH_ORIGINAL_COMMAND="repos; id" repo-scan'
+check "repo-scan: no write verb" sh -c '! SSH_ORIGINAL_COMMAND="git" repo-scan'
+check "repo-scan: / refused as a root" sh -c "echo '{\"roots\":[\"/\"]}' | repo-scan repos | grep -q 'not allowed'"
+check "claude-mgr: repos passed through" sh -c "echo '{\"roots\":[\"~\"],\"maxDepth\":1}' | SSH_ORIGINAL_COMMAND=repos claude-mgr | grep -q '\"ok\":true'"
+check "claude-mgr: git refuses a path outside the roots" sh -c "echo '{\"action\":\"fetch\",\"path\":\"/etc\"}' | claude-mgr git | grep -q outside_roots"
+mkdir -p "$T/scanonly"
+check "install --repo-scan-only" sh -c "HOME='$T/scanonly' '$REPO/install.sh' --repo-scan-only | grep -q sha256 && test -x '$T/scanonly/.local/bin/repo-scan' && test ! -e '$T/scanonly/.local/bin/claude-mgr'"
 
 # claude-mgr auth, against the stub login (nothing real is signed in or out)
 j() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {"d": d}))' "$1"; }
@@ -243,7 +254,7 @@ check "update without upstream" sh -c 'claude-keeper update 2>&1 | grep -q "no u
 
 # uninstall
 claude-keeper uninstall > "$T/un.log" 2>&1 || true
-check "uninstall removed scripts" test ! -e "$HOME/.local/bin/tmux-keeper"
+check "uninstall removed scripts" sh -c 'test ! -e "$HOME/.local/bin/tmux-keeper" && test ! -e "$HOME/.local/bin/repo-scan"'
 check "uninstall removed tmux.conf line" sh -c "! grep -qF keeper.conf '$HOME/.tmux.conf'"
 check "uninstall kept own settings" grep -qx 'set -g history-limit 5000' "$HOME/.tmux.conf"
 check "tmux sessions still running" tmux has-session -t alpha
