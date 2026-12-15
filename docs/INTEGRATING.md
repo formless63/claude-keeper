@@ -111,6 +111,34 @@ Use an SSH library in your server process (for Node, `ssh2`; Python,
   `daemon.state` is `"ok"` (about 30 s). Offer **Cancel** (`auth cancel`).
   A failed code needs a new `auth start`.
 
+### 3a. Negotiating with a host (keeper 1.5.0 and later)
+
+Hosts run mixed keeper versions, so ask before you rely on anything newer than
+1.4.x:
+
+- Call `capabilities` once per host and cache the reply. `protocol` (an
+  integer), `verbs` and `providers` say what you may call; `features` names
+  the optional additions. If it exits 2 with a `usage:` error the host is on
+  protocol 1: it works, it just has none of the new things. That is "unsupported",
+  not "failed". The same rule covers any other verb you find missing.
+- Ignore keys you don't know in every reply. New fields are added without
+  notice (see [PROTOCOL.md](PROTOCOL.md#protocol-versions-and-compatibility)).
+- Compare `status.bootId` between polls. Unchanged: a network blip, the
+  sessions you saw are still there. Changed: the host restarted; its sessions
+  are gone until tmux-keeper restores them, so wait a few minutes (it saves
+  every 2 minutes) before concluding anything, and don't `start` a replacement
+  for a session you already track by `sessionId`. `null` means the host can't say.
+- Send a fresh `requestId` (a UUID) with every `start` and `codex-start`, and
+  reuse it when you retry that same launch after a timeout or a dropped
+  connection. A replayed answer has `"replayed": true`; no second session is
+  started. Don't reuse an id for a different launch. Without a `requestId`
+  `start` is not safe to retry blindly.
+- `sessions[].stopIntent` is `true` when a `stop` through claude-mgr ended the
+  session, `false` while it runs, `null` when keeper can't tell. Use it to
+  show "stopped by you" apart from "died"; don't treat `null` as either.
+- Versions older than 1.5.0 send none of this: treat missing `bootId`,
+  `stopIntent` and `replayed` as "unknown".
+
 ### 4. Access and audit
 
 - Only the owner (admins) may use the page and its server endpoints.

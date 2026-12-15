@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.5.0 (2026-12-15)
+
+Protocol 2. Everything is additive: a 1.4.x client sees the same verbs,
+replies and exit codes, plus keys it ignores. `capabilities` tells a client
+whether a host has the rest; an older host answers it with exit 2 (`usage:`),
+which means protocol 1.
+
+- `claude-mgr capabilities`: `protocol` (2; 1 for a keeper without the verb),
+  `keeperVersion`, the exact `verbs` this binary accepts (the `repo-scan`
+  pass-through verbs included), `providers` (`claude`, `codex` installed),
+  `features` and `limits`.
+- `status` gains `bootId` (the kernel boot id) and `bootTime` (ISO 8601 UTC),
+  so a client can tell a host restart from a network blip. `null` when the host
+  has no source, never an error.
+- `start` and `codex-start` accept an optional `requestId` in their stdin JSON.
+  The same id within 24 hours returns the first call's stored result with
+  `"replayed": true` and starts nothing again; failures are not stored; a call
+  racing the first gets `inProgress`. Records live in
+  `~/.local/state/claude-keeper/requests/` (mode 600, pruned after 24 hours,
+  at most 1000). Without a `requestId` nothing changes.
+- Session entries in `status` gain `stopIntent`: `true` when the session was
+  ended with `claude-mgr stop` and has not been started since, `false` while
+  it runs, `null` when keeper doesn't know. Recorded in
+  `~/.local/state/claude-keeper/stops.json`; restore and respawn behavior is
+  unchanged.
+- PROTOCOL.md documents the protocol number, the new verb and fields, and the
+  rule that clients ignore unknown keys and read an unknown verb (exit 2) as
+  unsupported; INTEGRATING.md has a section on negotiating with a host.
+
 ## 1.4.1 (2026-12-14)
 
 - `repo-scan repos` no longer reports leftovers as failures. Broken work tree

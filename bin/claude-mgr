@@ -32,6 +32,12 @@ put it in authorized_keys as a forced command and the key can do nothing else.
                                      (never to GitHub, never forced)
   claude-mgr codex-start             JSON on stdin: {"path", "prompt"} -> a new
                                      Codex thread in the host's Codex app-server
+  claude-mgr capabilities            JSON: protocol number, verbs this binary
+                                     accepts, which providers are installed
+
+`start` and `codex-start` take an optional "requestId" in their stdin JSON: the
+same id within 24 h returns the first call's result ("replayed": true) instead
+of starting again.
 
 <id> is a background session's short id (8 hex) or any session's full
 sessionId (uuid). Output is always one JSON object; exit status 0 = ok.
@@ -39,7 +45,7 @@ sessionId (uuid). Output is always one JSON object; exit status 0 = ok.
 Forced-command mode: when SSH_ORIGINAL_COMMAND is set, the verb and arguments
 come from it (parsed with shlex, allow-listed), never from a shell.
 """
-import json, os, pwd, re, shlex, shutil, signal, subprocess, sys, time
+import atexit, hashlib, json, os, pwd, re, shlex, shutil, signal, subprocess, sys, time
 
 HOME = os.path.expanduser("~")
 CLAUDE_DIR = os.path.join(HOME, ".claude")
@@ -61,6 +67,11 @@ MAX_PROMPT = 8000
 CONFIG = os.path.join(HOME, ".config/claude-mgr")
 KEEPER_INSTALLED = os.path.join(HOME, ".local/state/claude-keeper/installed.json")
 UPDATE_STATE = os.path.join(HOME, ".local/state/claude-keeper/update.json")
+STATE_DIR = os.path.dirname(KEEPER_INSTALLED)
+REQUESTS_DIR = os.path.join(STATE_DIR, "requests")   # start/codex-start replay records
+STOPS = os.path.join(STATE_DIR, "stops.json")        # sessions stopped through `stop`
+BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
+PROC_STAT = "/proc/stat"
 KEEPER_CONF = os.path.join(HOME, ".config/tmux-keeper")
 CLAUDE_VERSIONS = os.path.join(HOME, ".local/share/claude/versions")
 CODEX_LINK = os.path.join(HOME, ".local/bin/codex")
@@ -108,6 +119,7 @@ def fill(template, **values):
 
 
 def out(obj, code=0):
+    obj = finish_request(obj, code)
     print(json.dumps(obj, indent=1, sort_keys=True))
     sys.exit(code)
 
@@ -139,6 +151,191 @@ def write_json(path, data):
     with open(tmp, "w") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp, path)
+
+
+def write_private(path, data):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+# --- protocol 2: boot id, request ids, stop intent -------------------------------------
+
+PROTOCOL = 2   # 1 = keeper 1.4.x and older (no `capabilities` verb)
+REQUEST_ID = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
+REQUEST_TTL = 24 * 3600        # a finished request is replayed for this long
+REQUEST_PENDING_TTL = 300      # an unfinished one blocks its id for this long
+REQUEST_MAX = 1000             # records kept at most
+STOP_TTL = 30 * 24 * 3600
+STOP_MAX = 500
+_request = None                # the request id this process has claimed, if any
+
+
+def boot_info():
+    """(bootId, bootTime): the kernel's boot id and the boot time as ISO 8601
+    UTC. Each is None when this host does not offer it."""
+    boot_id = boot_time = None
+    try:
+        with open(BOOT_ID_FILE) as f:
+            boot_id = f.read().strip() or None
+    except OSError:
+        pass
+    try:
+        with open(PROC_STAT) as f:
+            for line in f:
+                if line.startswith("btime "):
+                    boot_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(line.split()[1])))
+                    break
+    except (OSError, ValueError, IndexError, OverflowError):
+        pass
+    return boot_id, boot_time
+
+
+def request_file(verb, rid):
+    return os.path.join(REQUESTS_DIR, "%s-%s.json" % (verb, hashlib.sha256(("%s\0%s" % (verb, rid)).encode()).hexdigest()[:32]))
+
+
+def prune_requests():
+    now = time.time()
+    keep = []
+    try:
+        names = os.listdir(REQUESTS_DIR)
+    except OSError:
+        return
+    for n in names:
+        p = os.path.join(REQUESTS_DIR, n)
+        try:
+            m = os.stat(p).st_mtime
+            if now - m > REQUEST_TTL:
+                os.unlink(p)
+            else:
+                keep.append((m, p))
+        except OSError:
+            pass
+    for _m, p in sorted(keep)[:max(0, len(keep) - REQUEST_MAX + 1)]:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def begin_request(verb, req):
+    """Handle an optional "requestId" in a start-type request. A finished call
+    with the same id (within 24 h) prints its stored result with "replayed":
+    true and exits; otherwise the id is claimed for this call and finish_request
+    stores the result once the call succeeds."""
+    global _request
+    rid = req.get("requestId")
+    if rid is None:
+        return
+    if not isinstance(rid, str) or not REQUEST_ID.match(rid):
+        fail("requestId: 8 to 128 characters of letters, digits . _ : -", code=2)
+    prune_requests()
+    path = request_file(verb, rid)
+    os.makedirs(REQUESTS_DIR, mode=0o700, exist_ok=True)
+    for _ in range(3):
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            rec = read_json(path, None)
+            try:
+                age = time.time() - os.stat(path).st_mtime
+            except OSError:
+                continue   # pruned or released since: claim it again
+            if isinstance(rec, dict) and rec.get("state") == "done" and isinstance(rec.get("result"), dict) \
+                    and age <= REQUEST_TTL:
+                out({**rec["result"], "requestId": rid, "replayed": True})
+            if age < REQUEST_PENDING_TTL:
+                fail("an earlier call with this requestId is still running", requestId=rid, inProgress=True)
+            try:
+                os.unlink(path)   # an earlier call died without finishing
+            except OSError:
+                pass
+            continue
+        with os.fdopen(fd, "w") as f:
+            json.dump({"state": "pending", "verb": verb, "createdAt": int(time.time())}, f)
+        _request = {"path": path, "verb": verb, "id": rid}
+        atexit.register(release_request)
+        return
+    fail("could not claim the requestId")
+
+
+def release_request():
+    global _request
+    if _request is not None:
+        try:
+            os.unlink(_request["path"])
+        except OSError:
+            pass
+        _request = None
+
+
+def finish_request(obj, code):
+    """Called by out(): store a successful result under the claimed request id,
+    release the claim on anything else."""
+    global _request
+    if _request is None:
+        return obj
+    if code == 0 and isinstance(obj, dict) and obj.get("ok") is True:
+        obj = {**obj, "requestId": _request["id"], "replayed": False}
+        try:
+            write_private(_request["path"], {"state": "done", "verb": _request["verb"],
+                                             "createdAt": int(time.time()), "result": obj})
+            _request = None
+        except OSError:
+            release_request()
+    else:
+        release_request()
+    return obj
+
+
+def read_stops():
+    d = read_json(STOPS, {})
+    return d if isinstance(d, dict) else {}
+
+
+def record_stop(r):
+    """Remember that the user asked claude-mgr to stop this session, so `status`
+    can tell it from one that died. Best effort; never fails the stop."""
+    key = r.get("sessionId") or r.get("id")
+    if not key:
+        return
+    try:
+        now = int(time.time() * 1000)
+        stops = {k: v for k, v in read_stops().items()
+                 if isinstance(v, dict) and now - (v.get("at") or 0) < STOP_TTL * 1000}
+        stops[key] = {"at": now}
+        for k in sorted(stops, key=lambda k: stops[k]["at"])[:max(0, len(stops) - STOP_MAX)]:
+            del stops[k]
+        write_private(STOPS, stops)
+    except OSError:
+        pass
+
+
+def forget_stop(r):
+    key = r.get("sessionId") or r.get("id")
+    try:
+        stops = read_stops()
+        if key in stops:
+            del stops[key]
+            write_private(STOPS, stops)
+    except OSError:
+        pass
+
+
+def stop_intent(row, stops):
+    """true: a `stop` through claude-mgr ended this session and it has not been
+    started since. false: it is running. null: stopped and keeper does not know why."""
+    if row["running"]:
+        return False
+    s = stops.get(row["sessionId"] or row["id"])
+    if isinstance(s, dict) and isinstance(s.get("at"), (int, float)) and \
+            (not isinstance(row["startedAt"], (int, float)) or s["at"] >= row["startedAt"]):
+        return True
+    return None
 
 
 def agents():
@@ -219,6 +416,7 @@ def collect():
     pins = set(read_json(PINS, []))
     inst = vtuple(installed_claude())
     files = session_files()
+    stops = read_stops()
     rows = []
     for a in agents():
         sid = a.get("sessionId")
@@ -242,6 +440,7 @@ def collect():
             "claudeVersion": f.get("version"),
             "runningVersion": running_claude(a.get("pid")) if a.get("pid") else None,
         })
+        rows[-1]["stopIntent"] = stop_intent(rows[-1], stops)
         rv = vtuple(rows[-1]["runningVersion"])
         rows[-1]["updatePending"] = bool(rv and inst and rv < inst)
     rows.sort(key=lambda r: (not r["running"], r["kind"] != "background", -(r["startedAt"] or 0)))
@@ -259,7 +458,8 @@ def find(ident):
 
 def cmd_status(_args):
     v = run([claude_bin(), "--version"]).stdout.strip()
-    out({"ok": True, "host": os.uname().nodename, "user": pwd.getpwuid(os.getuid()).pw_name,
+    boot_id, boot_time = boot_info()
+    out({"ok": True, "bootId": boot_id, "bootTime": boot_time, "host": os.uname().nodename, "user": pwd.getpwuid(os.getuid()).pw_name,
          "time": int(time.time() * 1000), "claudeVersion": v, "projectsDir": PROJECTS,
          "keeperVersion": read_json(KEEPER_INSTALLED, {}).get("version"),
          "auth": auth_summary(with_account=True), "updates": updates_summary(),
@@ -269,11 +469,13 @@ def cmd_status(_args):
 def cmd_stop(args):
     r = find(args[0])
     if not r["running"]:
+        record_stop(r)
         out({"ok": True, "id": r["id"], "result": "already stopped"})
     if r["kind"] == "background":
         p = run([claude_bin(), "stop", r["shortId"]])
         if p.returncode != 0:
             fail("claude stop failed", detail=(p.stdout + p.stderr).strip()[-300:])
+        record_stop(r)
         # A stopped session stays out of tmux-keeper's respawn list at its next save.
         out({"ok": True, "id": r["id"], "result": (p.stdout or "stopped").strip()})
     pid = r["pid"]
@@ -285,6 +487,7 @@ def cmd_stop(args):
     if "claude" not in (exe + os.path.basename(cmdline)):
         fail("pid is not a claude process", id=r["id"], pid=pid)
     os.kill(pid, signal.SIGTERM)
+    record_stop(r)
     out({"ok": True, "id": r["id"], "result": f"sent SIGTERM to {pid}"})
 
 
@@ -318,6 +521,7 @@ def cmd_respawn(args):
     p = run([claude_bin(), "respawn", r["shortId"]], timeout=120)
     if p.returncode != 0:
         fail("claude respawn failed", detail=(p.stdout + p.stderr).strip()[-300:])
+    forget_stop(r)
     out({"ok": True, "id": r["id"], "result": p.stdout.strip()})
 
 
@@ -365,6 +569,7 @@ def cmd_remove(args):
         if archive:
             shutil.rmtree(archive, ignore_errors=True)
         fail("claude rm refused", id=short, detail=(p.stdout + p.stderr).strip()[-300:])
+    forget_stop(r)
     pins = read_json(PINS, None)
     if isinstance(pins, list) and short in pins:
         write_json(PINS, [x for x in pins if x != short])
@@ -513,6 +718,7 @@ def cmd_start(_args):
         fail("start wants a JSON object on stdin")
     if not isinstance(req, dict):
         fail("start wants a JSON object on stdin")
+    begin_request("start", req)
     raw = req.get("path")
     if not isinstance(raw, str) or not raw.startswith("/") or len(raw) > MAX_PATH or "\0" in raw:
         fail("path: an absolute path to an existing folder under the home directory")
@@ -718,14 +924,6 @@ def auth_status_obj():
     return {"ok": True, "host": os.uname().nodename, "time": int(time.time() * 1000),
             "account": account(), "daemon": s["daemon"],
             "credentialsUpdatedAt": s["credentialsUpdatedAt"], "signIn": s["signIn"]}
-
-
-def write_private(path, data):
-    tmp = f"{path}.tmp.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f)
-    os.replace(tmp, path)
 
 
 def auth_helper(handle):
@@ -1474,6 +1672,7 @@ def launch_local(codex, path, prompt):
 
 def cmd_codex_start(_args):
     req = read_stdin_json("codex-start")
+    begin_request("codex-start", req)
     raw = req.get("path")
     if not isinstance(raw, str) or not raw.startswith("/") or len(raw) > MAX_PATH or "\0" in raw:
         refuse("outside_home", "path: an absolute path to an existing folder under the home directory")
@@ -1521,6 +1720,15 @@ def codex_status():
         return {"available": False, "error": str(e)[-300:]}
 
 
+def cmd_capabilities(_args):
+    claude = os.access(os.path.join(HOME, ".local/bin/claude"), os.X_OK) or shutil.which("claude") is not None
+    out({"ok": True, "protocol": PROTOCOL, "keeperVersion": keeper_version(), "verbs": list(VERBS),
+         "providers": {"claude": bool(claude), "codex": bool(codex_bin())},
+         "features": ["boot-id", "request-id", "stop-intent"],
+         "limits": {"maxPromptChars": MAX_PROMPT, "maxStdinBytes": MAX_STDIN,
+                    "requestIdTtlSeconds": REQUEST_TTL}})
+
+
 VERBS = {
     "status": (cmd_status, 0),
     "stop": (cmd_stop, 1),
@@ -1534,6 +1742,7 @@ VERBS = {
     "auth": (cmd_auth, None),   # 1 or 2 arguments, checked by cmd_auth
     "git": (cmd_git, 0),
     "codex-start": (cmd_codex_start, 0),
+    "capabilities": (cmd_capabilities, 0),
 }
 VERBS.update({v: (scan_verb(v), 0) for v in SCAN_STDIN})
 

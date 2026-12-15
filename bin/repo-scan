@@ -29,7 +29,7 @@ only, so the file can be copied to a server on its own.
 """
 import base64, glob, json, os, pwd, re, shlex, sqlite3, subprocess, sys, time
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 MAX_STDIN = 64 * 1024
 GIT_TIMEOUT = 10
 TEXT_CAPS = {"subject": 200, "prompt": 1000, "summary": 300, "error": 300, "title": 300}

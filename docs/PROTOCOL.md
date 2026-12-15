@@ -12,6 +12,27 @@ one JSON object on stdout and exits.
 
 Treat a non-JSON stdout or any other exit code as a transport failure.
 
+## Protocol versions and compatibility
+
+The protocol is a small integer, reported by [`capabilities`](#capabilities).
+Keeper 1.4.x and older have no such verb and are **protocol 1**; keeper 1.5.0
+is **protocol 2**. Changes inside a protocol number only add things:
+
+- **Clients must ignore unknown keys** in every reply (and in `status` session
+  entries, `auth`, `repos`, and so on). New fields appear without a protocol
+  bump.
+- **An unknown verb exits 2** with `{"ok": false, "error": "usage: ..."}`. A
+  client that sends `capabilities` to a host that predates it gets exactly
+  that: treat it as "protocol 1, verb unsupported", never as a failure of the
+  host. Do the same for any verb in a later protocol.
+- Existing verbs, replies and exit codes of protocol 1 are unchanged in
+  protocol 2. Everything below marked "protocol 2" is optional for callers: a
+  request without the new keys behaves exactly as it did.
+
+A client should call `capabilities` once per host (and again after it sees a
+different `keeperVersion` or `bootId`), cache the answer, and use the `verbs`
+list rather than probing by error.
+
 ## Calling it
 
 Locally: `claude-mgr <verb> [arg]`.
@@ -37,6 +58,8 @@ claude-mgr status
 ```json
 {
  "ok": true,
+ "bootId": "7f1e0c9a-5d3b-4c0e-9a6f-2b8d1e4c7a10",
+ "bootTime": "2026-12-15T04:12:09Z",
  "host": "devbox",
  "user": "alice",
  "time": 1794700000000,
@@ -83,7 +106,8 @@ claude-mgr status
    "remoteControlUrl": "https://claude.ai/code/session_...",
    "claudeVersion": "2.1.325",
    "runningVersion": "2.1.325",
-   "updatePending": false
+   "updatePending": false,
+   "stopIntent": false
   }
  ]
 }
@@ -92,6 +116,8 @@ claude-mgr status
 | Field | Meaning |
 |---|---|
 | `time`, `startedAt` | Milliseconds since the epoch. |
+| `bootId` | Protocol 2. The kernel's boot id (`/proc/sys/kernel/random/boot_id`), unchanged until the host restarts. A different value than last time means the host rebooted (its sessions were killed and are restored by tmux-keeper); the same value means a network blip. `null` when the host has no such file; never an error. |
+| `bootTime` | Protocol 2. When the host booted, ISO 8601 UTC (`2026-12-15T04:12:09Z`, from `/proc/stat`), whole seconds. `null` when unavailable. |
 | `keeperVersion` | The installed claude-keeper version, or `null` when claude-mgr was installed by hand. |
 | `projectsDir` | Where `create` makes folders (`$CLAUDE_MGR_PROJECTS`, default `~/projects`). |
 | `auth` | The host's sign-in, as in [`auth status`](#auth). Everything but `account` is read from files; `account` is the last `claude auth status`, reused for up to 10 minutes unless the stored login changed since (`account.checkedAt` says when it was read). Cheap to poll. |
@@ -108,10 +134,46 @@ claude-mgr status
 | `remoteControlUrl` | Opens the session in Claude's web/mobile Remote Control, when it is connected. |
 | `runningVersion` | The Claude version the session's process runs (native installs), else `null`. |
 | `updatePending` | `runningVersion` is older than the installed version: keeper-update restarts it once it is idle. |
+| `stopIntent` | Protocol 2. `true`: someone ended this session with `claude-mgr stop` and it has not been started since, so it should stay down (a crash or reboot loss is not this). `false`: it is running. `null`: it is stopped and keeper does not know why (it died, was stopped some other way, or was stopped before 1.5.0). Keeper records stops in `~/.local/state/claude-keeper/stops.json` (mode 600, entries dropped after 30 days, cleared by `respawn` and `remove`); a record older than the session's current `startedAt` is ignored. It is information only: restore and respawn behavior is unchanged. |
 
 Sorted: running first, background before interactive, newest first. `status`,
 `turnState` and `kind` values come straight from Claude Code; show them, don't
 switch on an exhaustive list. Fields may be added; ignore ones you don't know.
+
+## capabilities
+
+Protocol 2.
+
+```
+claude-mgr capabilities
+```
+
+```json
+{
+ "ok": true,
+ "protocol": 2,
+ "keeperVersion": "1.5.0",
+ "verbs": ["status", "stop", "pin", "unpin", "respawn", "remove", "create", "projects", "start", "auth",
+           "git", "codex-start", "capabilities", "version", "repos", "sizes", "docker", "sessions",
+           "sessions-index"],
+ "providers": {"claude": true, "codex": false},
+ "features": ["boot-id", "request-id", "stop-intent"],
+ "limits": {"maxPromptChars": 8000, "maxStdinBytes": 65536, "requestIdTtlSeconds": 86400}
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `protocol` | An integer. 2 for this keeper; 1 is how to treat a keeper without this verb. |
+| `keeperVersion` | The installed version (the checkout's `VERSION` when claude-mgr was installed by hand). |
+| `verbs` | Exactly the top-level verbs this claude-mgr accepts, including the `repo-scan` pass-through verbs (`version`, `repos`, `sizes`, `docker`, `sessions`, `sessions-index`). A verb that is not listed exits 2. `auth` is one verb with subcommands. The list says what the binary accepts, not whether a pass-through's `repo-scan` is installed (that failure is an ordinary `ok: false`). |
+| `providers` | Whether the `claude` and `codex` programs are installed on this host. |
+| `features` | Names of the protocol 2 additions this keeper has: `boot-id` (`status.bootId`, `bootTime`), `request-id` (`requestId` on `start` and `codex-start`), `stop-intent` (`stopIntent` on sessions). |
+| `limits` | `maxPromptChars` (the `prompt` of `start`, `create` and `codex-start`), `maxStdinBytes` (stdin of any verb), `requestIdTtlSeconds` (see [request ids](#request-ids-on-start-and-codex-start)). |
+
+It takes no arguments and is cheap. Over SSH it passes through the same
+forced-command parsing as every verb (`shlex`, no shell). It is claude-mgr
+only: a standalone `repo-scan` key does not answer it (unknown verb, exit 2).
 
 ## stop
 
@@ -125,7 +187,9 @@ back at a shell). Already stopped: ok with `"result": "already stopped"`.
 
 `{"ok": true, "id": "1a2b3c4d", "result": "..."}`
 
-A stopped background session is left out of the next reboot's respawn.
+A stopped background session is left out of the next reboot's respawn. A
+successful `stop` (also the `"already stopped"` reply) is remembered, and
+`status` then shows that session with `"stopIntent": true`.
 
 ## pin / unpin
 
@@ -244,6 +308,38 @@ exact folder is not trusted in `~/.claude.json`, it is trusted the way
 resolved folder:
 
 `{"ok": true, "path": "/home/alice/code/app", "id": "1a2b3c4d", "name": "app", "pinned": true}`
+
+`start` also accepts `requestId` (below). `create` does not, and is still not
+idempotent.
+
+### Request ids on start and codex-start
+
+Protocol 2. `start` and `codex-start` take an optional `"requestId"` in their
+stdin JSON, so a client can retry after a lost connection without starting a
+second session.
+
+| Key | Rule |
+|---|---|
+| `requestId` | A string of 8 to 128 characters: letters, digits, `.`, `_`, `:`, `-` (a UUID works). Anything else is exit 2 (`requestId: ...`) and nothing is started. Generate a new one per intended launch and reuse it only to retry that launch. |
+
+- First call with an id: runs as always. The reply gains `"requestId"` (echoed)
+  and `"replayed": false`, and the successful result is stored.
+- Any later call with the same id **for the same verb** within 24 hours: the
+  stored first result is returned with `"replayed": true`, exit 0, and nothing
+  is started. The stored result wins even if the new request's other keys
+  differ. The same id on `start` and on `codex-start` are two different
+  requests.
+- Only successes are stored. A call that fails (exit 1 or 2) leaves nothing
+  behind, so retrying the same id runs it again.
+- A call with the same id while the first is still running exits 1 with
+  `"inProgress": true` and starts nothing; wait and ask again. An unfinished
+  claim older than 5 minutes (the first call died) is discarded.
+- No `requestId`: nothing changes. No stored state, no new reply keys.
+- Storage: `~/.local/state/claude-keeper/requests/`, one file per request,
+  directory mode 700, files mode 600, keyed by a hash of verb and id. Files
+  older than 24 hours are deleted on the next call that carries an id, and at
+  most 1000 are kept. The files hold the reply (ids and paths, never the
+  prompt).
 
 ## auth
 
@@ -650,7 +746,10 @@ characters and is never put on a command line.
 {"ok": true, "threadId": "<thread id>", "path": "/home/alice/code/app", "mode": "proxy", "pid": null}
 ```
 
-`pid` is the `codex exec` process in `local` mode, else `null`. Refusals:
+`pid` is the `codex exec` process in `local` mode, else `null`. An optional
+`requestId` works as for [`start`](#request-ids-on-start-and-codex-start): the
+same id within 24 hours returns this reply with `"replayed": true` and starts
+no second thread. Refusals:
 `codex_missing`, `outside_home`, `no_thread` (with `detail`, and `threadId`
 when the thread started but its first turn did not). Approvals and sandbox
 follow the host's Codex configuration; no bypass flag is ever passed.
@@ -687,4 +786,5 @@ For the inventory verbs:
 | `sessions` | 60 s | 4 MiB |
 | `git` | 120 s | 2 MiB |
 | `codex-start` | 60 s | 64 KiB |
+| `capabilities` | 20 s | 2 MiB |
 
